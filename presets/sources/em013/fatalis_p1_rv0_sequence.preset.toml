@@ -1,0 +1,152 @@
+# ============================================================================
+# Declarative THK Preset Source: Fatalis (em013) P1 Bipedal RV0 Sequence
+# Standard TOML 1.0 — compiled via:
+#   python tools/thk_meta_tool.py compile \
+#       presets/sources/em013/fatalis_p1_rv0_sequence.preset.toml \
+#       --explain -o presets/fatalis_p1_rv0_sequence.txt
+#
+# Pure-RNG port of the P1 bipedal RegisterVar0 (var_0 / bi_switch_timer)
+# move sequence with zero .thk file patching:
+#   - RV0 = 1       (>900)  : Triple fireball (l2_high_power_three_breath_multi_start)
+#                             (<=900 keeps vanilla melee table)
+#   - RV0 = 2       (>900)  : Single fireball (l2_breath_single)
+#                             (<=900 keeps vanilla melee table)
+#   - RV0 = 3       (<4500) : Snake fire (l2_snake_fire_shoot)
+#   - RV0 = 4, 5    (>900)  : Cone breath (l2_special_wide_range_fire_shoot)
+#   - RV0 = 6       (>900)  : Single fireball (l2_breath_single)
+#   - RV0 = 7       (<=900) : Quick bite / near scratch (l2_near_scratch)
+#   - RV0 = 7, 8    (>900)  : Cone breath (l2_special_wide_range_fire_shoot)
+#   - Stance check (RV0 7..14): 10% early switch suppressed -> 0% (preserves RV0 >= 15 forced switch)
+#   - RV0 = 1..15   : Suppresses bipedal extra charge & bans l2_rush_start / l2_switch_l4_body_press
+#                     with proportional vanilla weights preserved on remaining moves.
+# ============================================================================
+
+meta = "em013.thkmeta.toml"
+groups = "em013.groups.toml"
+name = "fatalis_p1_rv0_sequence"
+desc = "黑龙P1二足RV0出招序列(基于实时var_0寄存器：1三球/2单球/3S火/4-5扇/6单球/7近小拍远扇/8远扇，禁二足车与下压并禁提前转姿态)"
+desc_en = "Fatalis P1 Bipedal RV0 Sequence (live var_0: 1 triple, 2 single, 3 snake, 4-5 cone, 6 single, 7 scratch/cone, 8 cone; bans bi rush/press & early switch)"
+
+# ----------------------------------------------------------------------------
+# 1. P1 Bipedal Main Combat RV0 Sequence (`n75..n79`, live `var_0` / `reg0`)
+# ----------------------------------------------------------------------------
+
+[[rules]]
+when = { p1 = "bi", context = "main", has = "l2_high_power_three_breath_multi_start" }
+reg = { bi_switch_timer = 1 }
+do = "l2_high_power_three_breath_multi_start"
+label = "P1二足 RV0=1 三火球"
+label_en = "P1 Bi RV0=1 Triple Fireball"
+
+[[rules]]
+when = { p1 = "bi", context = "main", has = "l2_breath_single" }
+reg = { bi_switch_timer = 2 }
+do = "l2_breath_single"
+label = "P1二足 RV0=2 单火球"
+label_en = "P1 Bi RV0=2 Single Fireball"
+
+[[rules]]
+when = { p1 = "bi", context = "main", has = "l2_snake_fire_shoot" }
+reg = { bi_switch_timer = 3 }
+do = "l2_snake_fire_shoot"
+label = "P1二足 RV0=3 地面S火"
+label_en = "P1 Bi RV0=3 Snake Fire"
+
+[[rules]]
+when = { p1 = "bi", context = "main", dist = ">= 900", has = "l2_special_wide_range_fire_shoot" }
+reg = { bi_switch_timer = "4..5" }
+do = "l2_special_wide_range_fire_shoot"
+label = "P1二足 RV0=4..5 远扇火"
+label_en = "P1 Bi RV0=4..5 Far Cone"
+
+[[rules]]
+when = { p1 = "bi", context = "main", dist = ">= 900", has = "l2_breath_single" }
+reg = { bi_switch_timer = 6 }
+do = "l2_breath_single"
+label = "P1二足 RV0=6 远单火球"
+label_en = "P1 Bi RV0=6 Far Single Fireball"
+
+[[rules]]
+when = { p1 = "bi", context = "main", range = "bi_close", has = "l2_near_scratch" }
+reg = { bi_switch_timer = 7 }
+do = "l2_near_scratch"
+label = "P1二足 RV0=7 近距离小拍"
+label_en = "P1 Bi RV0=7 Close Scratch"
+
+[[rules]]
+when = { p1 = "bi", context = "main", dist = ">= 900", has = "l2_special_wide_range_fire_shoot" }
+reg = { bi_switch_timer = "7..8" }
+do = "l2_special_wide_range_fire_shoot"
+label = "P1二足 RV0=7..8 远扇火"
+label_en = "P1 Bi RV0=7..8 Far Cone"
+
+# ----------------------------------------------------------------------------
+# 2. P1 Bipedal Stance Stability (RV0=7..14: 10% early switch -> 0%; RV0>=15 untouched)
+# ----------------------------------------------------------------------------
+
+[[rules]]
+when = { p1 = "bi", context = "stance_check" }
+do = "cancel"
+label = "P1二足 禁提前转四足(保留RV0>=15强转)"
+label_en = "P1 Bi Suppress Early Quad Switch"
+
+# ----------------------------------------------------------------------------
+# 3. P1 Bipedal RV0=1..15: Suppress Extra Charge & Ban Rush / Body Press
+# ----------------------------------------------------------------------------
+
+[[rules]]
+when = { p1 = "bi", context = "extra_charge" }
+reg = { bi_switch_timer = "1..15" }
+do = "cancel"
+label = "P1二足 RV0=1..15 禁额外龙车"
+label_en = "P1 Bi RV0=1..15 Cancel Extra Charge"
+
+[[rules]]
+when = { p1 = "bi", context = "main", range = "bi_ultra" }
+reg = { bi_switch_timer = "1..15" }
+ban = "l2_rush_start"
+label = "P1二足 超远(>4500) 禁二足龙车"
+label_en = "P1 Bi Ultra (>4500) Ban Rush"
+
+[[rules]]
+when = { p1 = "bi", expr = "abs_dy>300" }
+reg = { bi_switch_timer = "1..15" }
+ban = ["l2_rush_start", "l2_switch_l4_body_press"]
+label = "P1二足 高度差(>300) 禁龙车/下压"
+label_en = "P1 Bi High-dY Ban Rush/Press"
+
+[[rules]]
+when = { p1 = "bi", expr = "target_type=1", range = "bi_ultra" }
+reg = { bi_switch_timer = "1..15" }
+ban = "l2_rush_start"
+label = "P1二足 随从超远 禁二足龙车"
+label_en = "P1 Bi Palico Ultra Ban Rush"
+
+# ----------------------------------------------------------------------------
+# 4. Shared Non-Phase-Gated Bipedal Guards (tag = "guard", toggleable in P2/P3)
+# ----------------------------------------------------------------------------
+
+[[rules]]
+when = { context = "occluded", stance = "bi", flame = "normal" }
+reg = { bi_switch_timer = "1..15" }
+ban = "l2_rush_start"
+tag = "guard"
+label = "二足遮挡(普通火) 禁二足龙车"
+label_en = "Bi Occluded (Normal Flame) Ban Rush"
+
+[[rules]]
+when = { stance = "bi", expr = "em_110=2" }
+reg = { bi_switch_timer = "1..15" }
+ban = "l2_rush_start"
+skip_if_all_banned = true
+tag = "guard"
+label = "二足受击反击(em_110=2) 禁二足龙车"
+label_en = "Bi Counter (em_110=2) Ban Rush"
+
+[[rules]]
+followup = "l2_switch_l4_body_press"
+reg = { bi_switch_timer = "1..15" }
+ban = ["l2_switch_l4_body_press", "l2_rush_start"]
+tag = "guard"
+label = "二足钩爪反击 禁下压/龙车"
+label_en = "Bi Clutch Counter Ban Press/Rush"

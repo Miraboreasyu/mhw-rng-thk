@@ -220,5 +220,180 @@ int main(int argc, char** argv) {
         assert(thk::Sha256HexLower(rawText).size() == 64U);
         std::printf("[OK] Pure-C++ SHA-256 vectors & LoadPresetFromFile raw text capture PASSED!\n");
     }
+
+    // 8. Runtime THK register filter (`reg0..reg21`) parsing, edge cases & fatalis_p1_rv0_sequence replay
+    {
+        // Syntax edge cases & fail-closed checks
+        {
+            const std::string regSyntax =
+                "name = reg_syntax_test\n"
+                "rule mon=101 d=0 f=0 node=77 seg0=* -> 55:220 reg0=1\n"
+                "rule mon=101 d=0 f=0 node=77 seg0=* -> 55:193 reg0=4..5\n"
+                "rule mon=101 d=0 f=0 node=77 seg0=* -> 55:274 reg0=7+ reg11=0\n"
+                "rule mon=101 d=0 f=0 node=77 seg0=* -> 55:179 var_0!=0 reg1=..3\n"
+                "rule mon=101 d=0 f=0 node=78 seg0=* -> 55:179 reg21>=10\n";
+            thk::ThkPresetDocument rdoc{};
+            std::string rerr;
+            assert(thk::ParsePresetFromText(regSyntax, "reg_syntax_test", rdoc, rerr));
+            assert(rdoc.rules.size() == 5U);
+            assert(rdoc.rules[0].filter.regCount == 1U && rdoc.rules[0].filter.regs[0].slot == 0U);
+            assert(rdoc.rules[2].filter.regCount == 2U && rdoc.rules[2].filter.regs[1].slot == 11U);
+            assert(rdoc.rules[3].filter.regs[0].negate && rdoc.rules[3].filter.regs[0].minVal == 0);
+            assert(rdoc.rules[4].filter.regs[0].slot == 21U && rdoc.rules[4].filter.regs[0].hasMin &&
+                   rdoc.rules[4].filter.regs[0].minVal == 10 && !rdoc.rules[4].filter.regs[0].hasMax);
+
+            // Invalid register slot / syntax must fail cleanly
+            thk::ThkPresetDocument badReg{};
+            std::string badErr;
+            assert(!thk::ParsePresetFromText("rule mon=101 d=0 f=0 node=77 seg0=* -> 55:179 reg22=1\n", "bad", badReg, badErr));
+            assert(!thk::ParsePresetFromText("rule mon=101 d=0 f=0 node=77 seg0=* -> 55:179 reg0=5..3\n", "bad", badReg, badErr));
+            assert(!thk::ParsePresetFromText("rule mon=101 d=0 f=0 node=77 seg0=* -> 55:179 reg0=abc\n", "bad", badReg, badErr));
+
+            // Fail-closed when regsValid == false
+            thk::ThkEngine re;
+            re.activePresetName = rdoc.name;
+            re.presetRules      = rdoc.rules;
+            auto ctxNoRegs = MakeD0Ctx(77, {{220, 20.0f}, {193, 20.0f}, {274, 20.0f}, {179, 20.0f}});
+            ctxNoRegs.regsValid = false;
+            ctxNoRegs.regs[0]   = 1;
+            re.EvaluateRulesLocked(ctxNoRegs, dec, wp, needObs, nv);
+            assert(!dec.shouldOverride);
+
+            // Exact, range, lower-bound + multi-slot, and !=0 matching
+            auto ctxRegs = ctxNoRegs;
+            ctxRegs.regsValid = true;
+            ctxRegs.regs[0]   = 1;
+            re.EvaluateRulesLocked(ctxRegs, dec, wp, needObs, nv);
+            assert(dec.shouldOverride && re.recentControlled[0].targetNodeId == 220);
+            assert(re.recentControlled[0].regsValid && re.recentControlled[0].reg0 == 1);
+
+            ctxRegs.regs[0] = 5;
+            re.EvaluateRulesLocked(ctxRegs, dec, wp, needObs, nv);
+            assert(dec.shouldOverride && re.recentControlled[0].targetNodeId == 193);
+
+            ctxRegs.regs[0] = 9;
+            ctxRegs.regs[11] = 0;
+            re.EvaluateRulesLocked(ctxRegs, dec, wp, needObs, nv);
+            assert(dec.shouldOverride && re.recentControlled[0].targetNodeId == 274);
+
+            // When reg11 != 0, rule 3 misses and rule 4 (`var_0!=0 reg1=..3`) matches!
+            ctxRegs.regs[11] = 1;
+            ctxRegs.regs[1]  = 3;
+            re.EvaluateRulesLocked(ctxRegs, dec, wp, needObs, nv);
+            assert(dec.shouldOverride && re.recentControlled[0].targetNodeId == 179);
+
+            // When reg1 = 4, rule 4 also misses -> vanilla
+            ctxRegs.regs[1] = 4;
+            re.EvaluateRulesLocked(ctxRegs, dec, wp, needObs, nv);
+            assert(!dec.shouldOverride);
+        }
+
+        // Full replay of compiled `presets/fatalis_p1_rv0_sequence.txt`
+        std::ifstream rvIfs("presets/fatalis_p1_rv0_sequence.txt", std::ios::binary);
+        assert(rvIfs.good());
+        std::ostringstream rvOss;
+        rvOss << rvIfs.rdbuf();
+        thk::ThkPresetDocument rvDoc{};
+        std::string rvErr;
+        if (!thk::ParsePresetFromText(rvOss.str(), "fatalis_p1_rv0_sequence", rvDoc, rvErr)) {
+            std::fprintf(stderr, "ParsePresetFromText(fatalis_p1_rv0_sequence) failed: %s\n", rvErr.c_str());
+            return 1;
+        }
+        assert(rvDoc.rules.size() == 22U);
+
+        thk::ThkEngine rve;
+        rve.activePresetName = rvDoc.name;
+        rve.presetRules      = rvDoc.rules;
+        assert(!rve.AnyActiveRuleNeedsNaturalMoves()); // Pure stateless register filter
+
+        auto mkFar  = [](std::int32_t rv0) {
+            auto c = MakeD0Ctx(77, {{179, 23.0f}, {220, 17.0f}, {184, 25.0f}, {282, 10.0f}, {193, 20.0f}, {274, 5.0f}});
+            c.regsValid = true;
+            c.regs[0]   = rv0;
+            return c;
+        };
+        auto mkNear = [](std::int32_t rv0) {
+            auto c = MakeD0Ctx(75, {{172, 30.0f}, {298, 15.0f}, {185, 25.0f}, {297, 10.0f}, {274, 20.0f}});
+            c.regsValid = true;
+            c.regs[0]   = rv0;
+            return c;
+        };
+        auto mkUltra = [](std::int32_t rv0) {
+            auto c = MakeD0CtxSeg(79, 0, {{179, 35.0f}, {220, 30.0f}, {215, 35.0f}});
+            c.regsValid = true;
+            c.regs[0]   = rv0;
+            return c;
+        };
+
+        // RV0 = 0 -> vanilla
+        rve.EvaluateRulesLocked(mkFar(0), dec, wp, needObs, nv);
+        assert(!dec.shouldOverride && !wp.active);
+        // RV0 = 1 -> >900 triple (55:220); <=900 vanilla
+        rve.EvaluateRulesLocked(mkFar(1), dec, wp, needObs, nv);
+        assert(dec.shouldOverride && rve.recentControlled[0].targetNodeId == 220);
+        rve.EvaluateRulesLocked(mkNear(1), dec, wp, needObs, nv);
+        assert(!dec.shouldOverride && !wp.active);
+        // RV0 = 2 -> >900 single (55:179); <=900 vanilla
+        rve.EvaluateRulesLocked(mkFar(2), dec, wp, needObs, nv);
+        assert(dec.shouldOverride && rve.recentControlled[0].targetNodeId == 179);
+        rve.EvaluateRulesLocked(mkNear(2), dec, wp, needObs, nv);
+        assert(!dec.shouldOverride && !wp.active);
+        // RV0 = 3 -> BOTH <=900 and >900 snake fire (55:274); >=4500 bans rush -> weighted 179/220
+        rve.EvaluateRulesLocked(mkNear(3), dec, wp, needObs, nv);
+        assert(dec.shouldOverride && rve.recentControlled[0].targetNodeId == 274);
+        rve.EvaluateRulesLocked(mkFar(3), dec, wp, needObs, nv);
+        assert(dec.shouldOverride && rve.recentControlled[0].targetNodeId == 274);
+        rve.EvaluateRulesLocked(mkUltra(3), dec, wp, needObs, nv);
+        assert(!dec.shouldOverride && wp.active && wp.optCount == 2U);
+        // RV0 = 4, 5 -> >900 cone (55:193); <=900 vanilla
+        for (std::int32_t v : {4, 5}) {
+            rve.EvaluateRulesLocked(mkFar(v), dec, wp, needObs, nv);
+            assert(dec.shouldOverride && rve.recentControlled[0].targetNodeId == 193);
+            rve.EvaluateRulesLocked(mkNear(v), dec, wp, needObs, nv);
+            assert(!dec.shouldOverride && !wp.active);
+        }
+        // RV0 = 6 -> >900 single (55:179); <=900 vanilla
+        rve.EvaluateRulesLocked(mkFar(6), dec, wp, needObs, nv);
+        assert(dec.shouldOverride && rve.recentControlled[0].targetNodeId == 179);
+        rve.EvaluateRulesLocked(mkNear(6), dec, wp, needObs, nv);
+        assert(!dec.shouldOverride && !wp.active);
+        // RV0 = 7 -> <=900 near scratch (55:172); >900 cone (55:193)
+        rve.EvaluateRulesLocked(mkNear(7), dec, wp, needObs, nv);
+        assert(dec.shouldOverride && rve.recentControlled[0].targetNodeId == 172);
+        rve.EvaluateRulesLocked(mkFar(7), dec, wp, needObs, nv);
+        assert(dec.shouldOverride && rve.recentControlled[0].targetNodeId == 193);
+        // RV0 = 8 -> >900 cone (55:193); <=900 vanilla
+        rve.EvaluateRulesLocked(mkFar(8), dec, wp, needObs, nv);
+        assert(dec.shouldOverride && rve.recentControlled[0].targetNodeId == 193);
+        rve.EvaluateRulesLocked(mkNear(8), dec, wp, needObs, nv);
+        assert(!dec.shouldOverride && !wp.active);
+        // RV0 = 9 -> n77/n75 vanilla; n79 bans rush (weighted 179/220)
+        rve.EvaluateRulesLocked(mkFar(9), dec, wp, needObs, nv);
+        assert(!dec.shouldOverride && !wp.active);
+        rve.EvaluateRulesLocked(mkUltra(9), dec, wp, needObs, nv);
+        assert(!dec.shouldOverride && wp.active && wp.optCount == 2U);
+        // RV0 = 16 -> n79 vanilla
+        rve.EvaluateRulesLocked(mkUltra(16), dec, wp, needObs, nv);
+        assert(!dec.shouldOverride && !wp.active);
+        // Stance check (n15.s14) -> ENDR (suppress 10% early switch)
+        auto n15s14 = MakeD0CtxSeg(15, 14, {}, {thk::kCtrlRandom, thk::kCtrlEndr});
+        n15s14.regsValid = true;
+        n15s14.regs[0]   = 10;
+        rve.EvaluateRulesLocked(n15s14, dec, wp, needObs, nv);
+        assert(dec.shouldOverride && (rve.recentControlled[0].ctrlFlags & thk::kCtrlKindMask) == thk::kCtrlEndr);
+        // Extra charge (n18.s7) at RV0=5 -> ENDR; at RV0=0 -> vanilla
+        auto n18s7 = MakeD0CtxSeg(18, 7, {}, {thk::kCtrlRandom, thk::kCtrlEndr});
+        n18s7.regsValid = true;
+        n18s7.regs[0]   = 5;
+        rve.EvaluateRulesLocked(n18s7, dec, wp, needObs, nv);
+        assert(dec.shouldOverride && (rve.recentControlled[0].ctrlFlags & thk::kCtrlKindMask) == thk::kCtrlEndr);
+        n18s7.regs[0] = 0;
+        rve.EvaluateRulesLocked(n18s7, dec, wp, needObs, nv);
+        assert(!dec.shouldOverride);
+
+        const auto* rvTrk = rve.FindLatestTracker(101);
+        assert(rvTrk && rvTrk->ruleCntCount == 0U);
+        std::printf("[OK] Runtime reg0..21 filter & fatalis_p1_rv0_sequence replay PASSED!\n");
+    }
     return 0;
 }

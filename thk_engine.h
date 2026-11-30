@@ -103,8 +103,23 @@ struct ThkCountGate {
     std::int32_t  refMoveNode = -1;
 };
 
-constexpr std::size_t kMaxFilterItems = 8U;
-constexpr std::size_t kMaxRuleSteps   = 16U;
+constexpr std::size_t kMaxFilterItems    = 8U;
+constexpr std::size_t kMaxRuleSteps      = 16U;
+constexpr std::size_t kMaxRegConstraints = 4U;
+
+struct ThkRegConstraint {
+    std::uint8_t slot   = 0U; // 0..21 (`var_0`..`var_21`)
+    bool         hasMin = false;
+    bool         hasMax = false;
+    bool         negate = false;
+    std::int32_t minVal = 0;
+    std::int32_t maxVal = 0;
+
+    bool Matches(std::int32_t v) const noexcept {
+        const bool inRange = (!hasMin || v >= minVal) && (!hasMax || v <= maxVal);
+        return negate ? !inRange : inRange;
+    }
+};
 
 struct ThkContextSlot {
     std::int32_t monsterId   = -1;
@@ -151,6 +166,8 @@ struct ThkRuleFilter {
     std::uint8_t prevCallerCount = 0U; // 0  = any previous caller
     std::int32_t prevCallers[kMaxFilterItems]{};
     std::int32_t prevCtxId       = -1; // -1 = none; >=0 = index into ThkEngine::presetContexts
+    std::uint8_t regCount        = 0U; // 0  = any THK registers
+    ThkRegConstraint regs[kMaxRegConstraints]{};
 };
 
 struct ThkRule {
@@ -334,6 +351,8 @@ struct ThkEventRecord {
     std::int32_t  seg0             = -1;
     std::int32_t  callerNode       = -1;
     std::int32_t  unwoundCaller    = -1;
+    bool          regsValid        = false;
+    std::int32_t  reg0             = 0;
     std::uint64_t monsterDecisions = 0ULL;
     std::uint32_t nodeVisitNum     = 0U;
     std::uint32_t ruleId           = 0U;
@@ -647,6 +666,15 @@ struct ThkEngine {
             }
             if (!hit) return false;
         }
+        if (f.regCount > 0U) {
+            if (!lc.regsValid) return false;
+            for (std::uint8_t i = 0U; i < f.regCount; ++i) {
+                const auto& rc = f.regs[i];
+                if (rc.slot >= kThkRegCount || !rc.Matches(lc.regs[rc.slot])) {
+                    return false;
+                }
+            }
+        }
         if (HasPrevFilter(f)) {
             if (!trk.lastMove.valid) return false;
             if (f.prevMoveCount > 0U) {
@@ -825,6 +853,8 @@ struct ThkEngine {
         rec.seg0             = seg0;
         rec.callerNode       = lc.callerNodeIdx;
         rec.unwoundCaller    = lc.unwoundCallerNodeIdx;
+        rec.regsValid        = lc.regsValid;
+        rec.reg0             = lc.regsValid ? lc.regs[0] : 0;
         rec.monsterDecisions = trk.totalDecisions;
         rec.nodeVisitNum     = nodeVisitNum;
         rec.ruleId           = ruleId;
@@ -1040,6 +1070,8 @@ struct ThkEngine {
             rec.seg0             = (lc.candCount > 0U) ? lc.cands[0].segIdx : -1;
             rec.callerNode       = lc.callerNodeIdx;
             rec.unwoundCaller    = lc.unwoundCallerNodeIdx;
+            rec.regsValid        = lc.regsValid;
+            rec.reg0             = lc.regsValid ? lc.regs[0] : 0;
             rec.monsterDecisions = trk.totalDecisions;
             rec.nodeVisitNum     = nodeVisitNum;
             rec.injectedU32      = detU32;

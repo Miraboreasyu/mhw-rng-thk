@@ -1,0 +1,45 @@
+# ============================================================================
+# Auto-Compiled Low-Level THK Preset (standalone from TOML meta + groups)
+# Compatible directly with `rng_thk.dll` (`thk_preset_io.h`).
+# ============================================================================
+name = fatalis_p1_rv0_sequence
+desc = 黑龙P1二足RV0出招序列(基于实时var_0寄存器：1三球/2单球/3S火/4-5扇/6单球/7近小拍远扇/8远扇，禁二足车与下压并禁提前转姿态)
+desc_en = Fatalis P1 Bipedal RV0 Sequence (live var_0: 1 triple, 2 single, 3 snake, 4-5 cone, 6 single, 7 scratch/cone, 8 cone; bans bi rush/press & early switch)
+
+# [#1 P1 Bi RV0=1 Triple Fireball] sel=[p1=bi context=main has=l2_high_power_three_breath_multi_start] reg=[reg0=1] do=l2_high_power_three_breath_multi_start | 9 d=0 pts -> 55:220
+rule mon=101 d=0 f=0,4 node=77,78,79 seg0=* -> 55:220 label="P1二足 RV0=1 三火球" label_en="P1 Bi RV0=1 Triple Fireball" reg0=1
+# [#2 P1 Bi RV0=2 Single Fireball] sel=[p1=bi context=main has=l2_breath_single] reg=[reg0=2] do=l2_breath_single | 9 d=0 pts -> 55:179
+rule mon=101 d=0 f=0,4 node=77,78,79 seg0=* -> 55:179 label="P1二足 RV0=2 单火球" label_en="P1 Bi RV0=2 Single Fireball" reg0=2
+# [#3 P1 Bi RV0=3 Snake Fire] sel=[p1=bi context=main has=l2_snake_fire_shoot] reg=[reg0=3] do=l2_snake_fire_shoot | 18 d=0 pts -> 55:274
+rule mon=101 d=0 f=0,4 node=75,76,77,78 seg0=* -> 55:274 label="P1二足 RV0=3 地面S火" label_en="P1 Bi RV0=3 Snake Fire" reg0=3
+# [#4 P1 Bi RV0=4..5 Far Cone] sel=[p1=bi context=main dist>=900 has=l2_special_wide_range_fire_shoot] reg=[reg0=4..5] do=l2_special_wide_range_fire_shoot | 8 d=0 pts -> 55:193
+rule mon=101 d=0 f=0,4 node=77,78 seg0=* -> 55:193 label="P1二足 RV0=4..5 远扇火" label_en="P1 Bi RV0=4..5 Far Cone" reg0=4..5
+# [#5 P1 Bi RV0=6 Far Single Fireball] sel=[p1=bi context=main dist>=900 has=l2_breath_single] reg=[reg0=6] do=l2_breath_single | 9 d=0 pts -> 55:179
+rule mon=101 d=0 f=0,4 node=77,78,79 seg0=* -> 55:179 label="P1二足 RV0=6 远单火球" label_en="P1 Bi RV0=6 Far Single Fireball" reg0=6
+# [#6 P1 Bi RV0=7 Close Scratch] sel=[p1=bi context=main range=bi_close has=l2_near_scratch] reg=[reg0=7] do=l2_near_scratch | 10 d=0 pts -> 55:172
+rule mon=101 d=0 f=0,4 node=75,76 seg0=* -> 55:172 label="P1二足 RV0=7 近距离小拍" label_en="P1 Bi RV0=7 Close Scratch" reg0=7
+# [#7 P1 Bi RV0=7..8 Far Cone] sel=[p1=bi context=main dist>=900 has=l2_special_wide_range_fire_shoot] reg=[reg0=7..8] do=l2_special_wide_range_fire_shoot | 8 d=0 pts -> 55:193
+rule mon=101 d=0 f=0,4 node=77,78 seg0=* -> 55:193 label="P1二足 RV0=7..8 远扇火" label_en="P1 Bi RV0=7..8 Far Cone" reg0=7..8
+# [#8 P1 Bi Suppress Early Quad Switch] sel=[p1=bi context=stance_check] do=cancel | 2 d=0 pts -> ENDR
+rule mon=101 d=0 f=0,4 node=14 seg0=22 -> ENDR label="P1二足 禁提前转四足(保留RV0>=15强转)" label_en="P1 Bi Suppress Early Quad Switch"
+rule mon=101 d=0 f=0,4 node=15 seg0=14 -> ENDR label="P1二足 禁提前转四足(保留RV0>=15强转)" label_en="P1 Bi Suppress Early Quad Switch"
+# [#9 P1 Bi RV0=1..15 Cancel Extra Charge] sel=[p1=bi context=extra_charge] reg=[reg0=1..15] do=cancel | 1 d=0 pts -> ENDR
+rule mon=101 d=0 f=0,4 node=18 seg0=* -> ENDR label="P1二足 RV0=1..15 禁额外龙车" label_en="P1 Bi RV0=1..15 Cancel Extra Charge" reg0=1..15
+# [#10 P1 Bi Ultra (>4500) Ban Rush] sel=[p1=bi context=main range=bi_ultra] reg=[reg0=1..15] ban=ban(l2_rush_start) | 1 d=0 pts acted=1/1 -> 55:179(35)+55:220(30)
+rule mon=101 d=0 f=0,4 node=79 seg0=* -> 55:179(35)+55:220(30) label="P1二足 超远(>4500) 禁二足龙车" label_en="P1 Bi Ultra (>4500) Ban Rush" reg0=1..15
+# [#11 P1 Bi High-dY Ban Rush/Press] sel=[p1=bi abs_dy>300] reg=[reg0=1..15] ban=ban(l2_rush_start,l2_switch_l4_body_press) | 3 d=0 pts acted=3/3 -> ELSER,ENDR
+rule mon=101 d=0 f=0,4 node=23 seg0=3 -> ELSER label="P1二足 高度差(>300) 禁龙车/下压" label_en="P1 Bi High-dY Ban Rush/Press" reg0=1..15
+rule mon=101 d=0 f=0,4 node=23 seg0=9..17 -> ENDR label="P1二足 高度差(>300) 禁龙车/下压" label_en="P1 Bi High-dY Ban Rush/Press" reg0=1..15
+# [#12 P1 Bi Palico Ultra Ban Rush] sel=[p1=bi target_type=1 range=bi_ultra] reg=[reg0=1..15] ban=ban(l2_rush_start) | 1 d=0 pts acted=1/1 -> 55:179(35)+55:220(30)
+rule mon=101 d=0 f=0,4 node=186 seg0=* -> 55:179(35)+55:220(30) label="P1二足 随从超远 禁二足龙车" label_en="P1 Bi Palico Ultra Ban Rush" reg0=1..15
+# [#13 Bi Occluded (Normal Flame) Ban Rush] sel=[context=occluded stance=bi flame=normal] reg=[reg0=1..15] ban=ban(l2_rush_start) | 3 d=0 pts acted=3/3 -> 55:179(30)+55:220(10)+55:184(15),55:179(30)+55:220(10)+55:188(15)
+rule mon=101 d=0 f=0,4 node=46 seg0=53..60 -> 55:179(30)+55:220(10)+55:184(15) tag=guard label="二足遮挡(普通火) 禁二足龙车" label_en="Bi Occluded (Normal Flame) Ban Rush" reg0=1..15
+rule mon=101 d=0 f=0,4 node=46 seg0=67 -> 55:179(30)+55:220(10)+55:188(15) tag=guard label="二足遮挡(普通火) 禁二足龙车" label_en="Bi Occluded (Normal Flame) Ban Rush" reg0=1..15
+# [#14 Bi Counter (em_110=2) Ban Rush] sel=[stance=bi em_110=2] reg=[reg0=1..15] ban=ban(l2_rush_start) | 3 d=0 pts acted=3/6,noop=1 -> 55:185,55:179,55:220(30)+55:184(40)+55:193(15)
+rule mon=101 d=0 f=0,4 node=21 seg0=29 -> 55:185 tag=guard label="二足受击反击(em_110=2) 禁二足龙车" label_en="Bi Counter (em_110=2) Ban Rush" reg0=1..15
+rule mon=101 d=0 f=0,4 node=21 seg0=34 -> 55:179 tag=guard label="二足受击反击(em_110=2) 禁二足龙车" label_en="Bi Counter (em_110=2) Ban Rush" reg0=1..15
+rule mon=101 d=0 f=0,4 node=21 seg0=93 -> 55:220(30)+55:184(40)+55:193(15) tag=guard label="二足受击反击(em_110=2) 禁二足龙车" label_en="Bi Counter (em_110=2) Ban Rush" reg0=1..15
+# [#15 Bi Clutch Counter Ban Press/Rush] sel=[d=1 in=l2_switch_l4_body_press] reg=[reg0=1..15] ban=ban(l2_switch_l4_body_press,l2_rush_start) | 3 d=1 pts acted=3/3 -> seg:2(30)+seg:3(30),seg:1(20)+seg:2(20)+seg:3(20)
+rule mon=101 d=1 f=55 node=7 caller=0 seg0=* -> seg:2(30)+seg:3(30) tag=guard label="二足钩爪反击 禁下压/龙车" label_en="Bi Clutch Counter Ban Press/Rush" reg0=1..15
+rule mon=101 d=1 f=55 node=8 caller=0 seg0=* -> seg:2(30)+seg:3(30) tag=guard label="二足钩爪反击 禁下压/龙车" label_en="Bi Clutch Counter Ban Press/Rush" reg0=1..15
+rule mon=101 d=1 f=55 node=9 caller=0 seg0=* -> seg:1(20)+seg:2(20)+seg:3(20) tag=guard label="二足钩爪反击 禁下压/龙车" label_en="Bi Clutch Counter Ban Press/Rush" reg0=1..15

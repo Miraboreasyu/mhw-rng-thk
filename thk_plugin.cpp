@@ -471,13 +471,17 @@ void PrintProbeLog() {
         } else {
             std::snprintf(chosenBuf, sizeof(chosenBuf), "%s", thk::CtrlMaskName(e.ctrlFlags));
         }
-        g_host->ChatPrintf("[thk] #%zu[%s] em=%u #%llu d=%u f=%d node=%d(n#%u) seg0=%d cal=%d -> %s | [%s]",
+        char rvBuf[24]{};
+        if (e.regsValid) {
+            std::snprintf(rvBuf, sizeof(rvBuf), " rv0=%d", e.reg0);
+        }
+        g_host->ChatPrintf("[thk] #%zu[%s] em=%u #%llu d=%u f=%d node=%d(n#%u) seg0=%d cal=%d%s -> %s | [%s]",
                            i + 1U,
                            e.wasControlled ? (en ? "CTL" : u8"控") : (en ? "VAN" : u8"原"),
                            e.monsterId,
                            static_cast<unsigned long long>(e.monsterDecisions),
                            e.depth, e.file, e.node, e.nodeVisitNum, e.seg0, e.unwoundCaller,
-                           chosenBuf, e.candSummary);
+                           rvBuf, chosenBuf, e.candSummary);
     }
 }
 
@@ -573,6 +577,14 @@ bool ParseCommonModifiers(int startIdx,
         if (low == "once" || low == "vanilla") { rule.seqEnd = thk::ThkSeqEndMode::kFallbackVanilla; continue; }
 
         const bool en = MhwRng_HostIsEnglish(g_host);
+        bool isRegTok = false;
+        if (thk::TryParseRegToken(tok, rule.filter, isRegTok)) {
+            continue;
+        }
+        if (isRegTok) {
+            outErr = (en ? "Invalid register filter: " : u8"无效寄存器过滤: ") + tok;
+            return false;
+        }
         const std::size_t eq = tok.find('=');
         if (eq == std::string::npos) {
             outErr = (en ? "Unknown arg: " : u8"未知参数: ") + tok;
@@ -1314,7 +1326,7 @@ void __fastcall Complete_Thk(const char*,
     if ((a0 == "seq" || a0 == "sequence") && argc == 5) {
         static const char* const kSeqMods[] = {
             "loop", "hold", "once", "scope=fired", "scope=node", "scope=total", "after=", "until=",
-            "prev=", "prev_d=", "prev_f=", "prev_node=", "prev_seg0=", "prev_caller="
+            "reg0=", "prev=", "prev_d=", "prev_f=", "prev_node=", "prev_seg0=", "prev_caller="
         };
         for (const char* m : kSeqMods) addCand(m, sinkCtx);
         return;
@@ -1322,7 +1334,7 @@ void __fastcall Complete_Thk(const char*,
     if ((a0 == "rule" || a0 == "rules") && a1 == "add" && argc >= 6) {
         static const char* const kRuleMods[] = {
             "after=", "until=", "every=", "when=rule", "when=node", "when=total",
-            "prev=", "prev_d=", "prev_f=", "prev_node=", "prev_seg0=", "prev_caller="
+            "reg0=", "prev=", "prev_d=", "prev_f=", "prev_node=", "prev_seg0=", "prev_caller="
         };
         for (const char* m : kRuleMods) addCand(m, sinkCtx);
     }
@@ -1616,8 +1628,8 @@ const MhwRngPluginDescriptor kPluginDesc = {
     kMhwRngApiVersion,
     "thk",
     u8"通用THK随机节点探测与纯RNG控招引擎",
-    "1.5.0",
-    u8"探测任意怪物THK节点、记录出招上下文，并支持门控/权重/序列/上下文化prev与声明式预设"
+    "1.6.0",
+    u8"探测任意怪物THK节点、记录出招上下文，并支持寄存器(reg0..21)/门控/权重/序列/上下文化prev与声明式预设"
 };
 
 } // namespace

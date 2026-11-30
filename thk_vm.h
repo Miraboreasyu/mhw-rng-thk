@@ -28,6 +28,8 @@ constexpr std::uintptr_t kRvaCThinkEmVft        = 0x324F320U; // `cThinkEm::vft`
 constexpr std::uintptr_t kOffMonsterId          = mhw1523::kOffEnemyMonsterId; // `uint32_t` (`em` ID: e.g. 101=Fatalis, 91=Rajang)
 constexpr std::uintptr_t kOffThinkEmToMgr       = 0x20U;
 constexpr std::uintptr_t kOffThinkEmMonster     = 0x08U;
+constexpr std::uintptr_t kOffThinkEmRegs        = 0x640U;     // `int32_t[22]` (`var_0`..`var_21` / `RegisterVar0..21`)
+constexpr std::size_t    kThkRegCount           = 22U;
 constexpr std::uintptr_t kOffMgrCandidates      = 0x40U;      // `ThkCandidate[30]` (`{ int32_t segIdx; float weight; }`)
 constexpr std::uintptr_t kOffMgrFrame0JumpStack = 0x200U;     // `20 * 0x10` (`{ uintptr_t nodeBase; uint64_t segIdx; }`)
 constexpr std::uintptr_t kOffMgrFrame0JumpCount = 0x340U;     // `int32_t` return stack count (0..20)
@@ -96,6 +98,8 @@ struct ThkVmContext {
     std::size_t        candCount            = 0U;
     float              totalWeight          = 0.0f;
     ThkCandidateOption cands[kMaxThkCandidates]{};
+    bool               regsValid            = false;
+    std::int32_t       regs[kThkRegCount]{};
 };
 
 using mhw_sdk::IsValidUserPtr;
@@ -160,11 +164,14 @@ inline bool ReadThkVmContextSEH(const MhwRngDrawContext* ctx, ThkVmContext& out)
             return false;
         }
 
+        const bool thinkEmValid =
+            IsValidUserPtr(thinkEm) &&
+            *reinterpret_cast<const std::uintptr_t*>(thinkEm) == (ctx->exeBase + kRvaCThinkEmVft);
+
         if (!IsValidUserPtr(monster)) {
             monster = *reinterpret_cast<const std::uintptr_t*>(mgr + kOffMgrMonster);
         }
-        if (!IsValidUserPtr(monster) && IsValidUserPtr(thinkEm) &&
-            *reinterpret_cast<const std::uintptr_t*>(thinkEm) == (ctx->exeBase + kRvaCThinkEmVft)) {
+        if (!IsValidUserPtr(monster) && thinkEmValid) {
             monster = *reinterpret_cast<const std::uintptr_t*>(thinkEm + kOffThinkEmMonster);
         }
         if (!IsValidUserPtr(monster)) {
@@ -174,6 +181,14 @@ inline bool ReadThkVmContextSEH(const MhwRngDrawContext* ctx, ThkVmContext& out)
 
         out.monsterPtr = monster;
         out.monsterId  = *reinterpret_cast<const std::uint32_t*>(monster + kOffMonsterId);
+
+        if (thinkEmValid) {
+            const auto* regPtr = reinterpret_cast<const std::int32_t*>(thinkEm + kOffThinkEmRegs);
+            for (std::size_t r = 0U; r < kThkRegCount; ++r) {
+                out.regs[r] = regPtr[r];
+            }
+            out.regsValid = true;
+        }
 
         const std::uint32_t depth = *reinterpret_cast<const std::uint32_t*>(mgr + kOffMgrDepth);
         if (depth > 1U) {

@@ -39,6 +39,16 @@ parser.add_argument(
     help="Path to checked-in compiled fatalis_sweet.txt",
 )
 parser.add_argument(
+    "--rv0-preset",
+    default=os.path.join(EM013_SRC, "fatalis_p1_rv0_sequence.preset.toml"),
+    help="Path to fatalis_p1_rv0_sequence .preset.toml source",
+)
+parser.add_argument(
+    "--rv0-compiled",
+    default=os.path.join(REPO_ROOT, "presets", "fatalis_p1_rv0_sequence.txt"),
+    help="Path to checked-in compiled fatalis_p1_rv0_sequence.txt",
+)
+parser.add_argument(
     "--main-thk",
     default=os.environ.get("MHW_THK_MAIN"),
     help="Optional path to main .thk (e.g. em013_00.thk) to enable raw bytecode replay & equivalence verify; falls back to MHW_THK_MAIN",
@@ -56,6 +66,8 @@ P1_PRESET_PATH = os.path.abspath(ARGS.p1_preset)
 P1_BASELINE_PATH = os.path.abspath(ARGS.p1_baseline)
 SWEET_PRESET_PATH = os.path.abspath(ARGS.sweet_preset)
 SWEET_COMPILED_PATH = os.path.abspath(ARGS.sweet_compiled)
+RV0_PRESET_PATH = os.path.abspath(ARGS.rv0_preset)
+RV0_COMPILED_PATH = os.path.abspath(ARGS.rv0_compiled)
 MAIN_THK = os.path.abspath(ARGS.main_thk) if ARGS.main_thk else None
 SUB_THK = os.path.abspath(ARGS.sub_thk) if ARGS.sub_thk else None
 
@@ -423,30 +435,99 @@ def resolve_cand_in_raw(alts, cands):
     return -1
 
 
+with tempfile.TemporaryDirectory() as td_reg:
+    # 4b. Runtime `reg` filter compilation, alias expansion, validation & eval_low_rule_set
+    reg_ok_toml = os.path.join(td_reg, "reg_ok.preset.toml")
+    with open(reg_ok_toml, "w", encoding="utf-8") as f:
+        f.write(
+            'name = "reg_unit"\n'
+            '[[rules]]\n'
+            'when = { p1 = "bi", context = "main", has = "l2_high_power_three_breath_multi_start" }\n'
+            'reg = { bi_switch_timer = 1 }\n'
+            'do = "l2_high_power_three_breath_multi_start"\n'
+            '[[rules]]\n'
+            'when = { p1 = "bi", context = "main", dist = ">= 900", has = "l2_special_wide_range_fire_shoot" }\n'
+            'reg = { var_0 = "in 4..5", quad_charged = "!= 1" }\n'
+            'do = "l2_special_wide_range_fire_shoot"\n'
+            '[[rules]]\n'
+            'when = { p1 = "bi", context = "main", dist = ">= 900", has = "l2_breath_single" }\n'
+            'reg = { reg0 = ">= 7" }\n'
+            'do = "l2_breath_single"\n'
+        )
+    err_reg = io.StringIO()
+    with contextlib.redirect_stderr(err_reg):
+        reg_txt = tmt.compile_preset_toml(reg_ok_toml, META_PATH, GROUPS_PATH, explain=True)
+    assert err_reg.getvalue() == "", f"Unexpected reg compile warnings:\n{err_reg.getvalue()}"
+    assert "reg0=1" in reg_txt and "reg0=4..5 reg11=!=1" in reg_txt and "reg0=7+" in reg_txt, reg_txt
+
+    reg_low_path = os.path.join(td_reg, "reg_ok.txt")
+    with open(reg_low_path, "w", encoding="utf-8") as f:
+        f.write(reg_txt)
+    r_dis, r_rules = tmt.parse_low_preset(reg_low_path)
+    pt77 = next(p for p in meta.d0_points if p.node_idx == 77 and p.seg0 == 1)
+    assert not tmt.eval_low_rule_set(r_rules, r_dis, 101, 0, 0, 77, 1, (), pt77.cands)[0]
+    res_r1 = tmt.eval_low_rule_set(r_rules, r_dis, 101, 0, 0, 77, 1, (), pt77.cands, regs={0: 1})
+    assert res_r1[0] and res_r1[2][0][0][:2] == (55, 220)
+    res_r5 = tmt.eval_low_rule_set(r_rules, r_dis, 101, 0, 0, 77, 1, (), pt77.cands, regs={0: 5, 11: 0})
+    assert res_r5[0] and res_r5[2][0][0][:2] == (55, 193)
+    assert not tmt.eval_low_rule_set(r_rules, r_dis, 101, 0, 0, 77, 1, (), pt77.cands, regs={0: 5, 11: 1})[0]
+    res_r9 = tmt.eval_low_rule_set(r_rules, r_dis, 101, 0, 0, 77, 1, (), pt77.cands, regs={0: 9})
+    assert res_r9[0] and res_r9[2][0][0][:2] == (55, 179)
+
+    for bad_body in (
+        '[[rules]]\nwhen = { p1 = "bi", context = "main" }\nreg = { var_22 = 1 }\ndo = "l2_breath_single"\n',
+        '[[rules]]\nwhen = { p1 = "bi", context = "main" }\nreg = { var_0 = "5..3" }\ndo = "l2_breath_single"\n',
+        '[[rules]]\nwhen = { p1 = "bi", context = "main" }\nreg = { var_0 = true }\ndo = "l2_breath_single"\n',
+        '[[rules]]\nwhen = { p1 = "bi", context = "main" }\nreg = { not_a_reg = 1 }\ndo = "l2_breath_single"\n',
+        '[[rules]]\nwhen = { p1 = "bi", context = "main" }\nreg = { var_0 = 1, var_1 = 1, var_2 = 1, var_3 = 1, var_4 = 1 }\ndo = "l2_breath_single"\n',
+    ):
+        bp = os.path.join(td_reg, "bad_reg.preset.toml")
+        with open(bp, "w", encoding="utf-8") as f:
+            f.write(bad_body)
+        raised = False
+        try:
+            tmt.compile_preset_toml(bp, META_PATH, GROUPS_PATH, explain=False)
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for invalid reg preset:\n{bad_body}"
+print("[PASS] Runtime `reg` compiler, alias resolution, error guards & evaluator verified")
+
 with tempfile.TemporaryDirectory() as td_comp:
     p1_comp_path = os.path.join(td_comp, "fatalis_p1_nasty.compiled.txt")
     sw_comp_path = os.path.join(td_comp, "fatalis_sweet.compiled.txt")
+    rv0_comp_path = os.path.join(td_comp, "fatalis_p1_rv0_sequence.compiled.txt")
 
-    err_p1, err_sw = io.StringIO(), io.StringIO()
+    err_p1, err_sw, err_rv0 = io.StringIO(), io.StringIO(), io.StringIO()
     with contextlib.redirect_stderr(err_p1):
         p1_comp_txt = tmt.compile_preset_toml(P1_PRESET_PATH, META_PATH, GROUPS_PATH, explain=True)
     assert err_p1.getvalue() == "", f"fatalis_p1_nasty compile warnings:\n{err_p1.getvalue()}"
     with contextlib.redirect_stderr(err_sw):
         sw_comp_txt = tmt.compile_preset_toml(SWEET_PRESET_PATH, META_PATH, GROUPS_PATH, explain=True)
     assert err_sw.getvalue() == "", f"fatalis_sweet compile warnings:\n{err_sw.getvalue()}"
+    with contextlib.redirect_stderr(err_rv0):
+        rv0_comp_txt = tmt.compile_preset_toml(RV0_PRESET_PATH, META_PATH, GROUPS_PATH, explain=True)
+    assert err_rv0.getvalue() == "", f"fatalis_p1_rv0_sequence compile warnings:\n{err_rv0.getvalue()}"
 
     with open(SWEET_COMPILED_PATH, "r", encoding="utf-8") as sf:
         checked_sw = sf.read()
     assert sw_comp_txt == checked_sw, "Checked-in presets/fatalis_sweet.txt is out of sync with fatalis_sweet.preset.toml"
-    print("[PASS] Clean compile (0 warnings) & fatalis_sweet.txt sync check passed")
+    with open(RV0_COMPILED_PATH, "r", encoding="utf-8") as rf:
+        checked_rv0 = rf.read()
+    assert rv0_comp_txt == checked_rv0, "Checked-in presets/fatalis_p1_rv0_sequence.txt is out of sync with fatalis_p1_rv0_sequence.preset.toml"
+    print("[PASS] Clean compile (0 warnings) & fatalis_sweet/fatalis_p1_rv0_sequence sync checks passed")
 
-    for p_w, txt_w in ((p1_comp_path, p1_comp_txt), (sw_comp_path, sw_comp_txt)):
+    for p_w, txt_w in (
+        (p1_comp_path, p1_comp_txt),
+        (sw_comp_path, sw_comp_txt),
+        (rv0_comp_path, rv0_comp_txt),
+    ):
         with open(p_w, "w", encoding="utf-8") as wf:
             wf.write(txt_w)
 
     compiled_targets = (
         ("fatalis_p1_nasty.compiled.txt", p1_comp_path),
         ("fatalis_sweet.txt", sw_comp_path),
+        ("fatalis_p1_rv0_sequence.txt", rv0_comp_path),
     )
 
     parsed_presets = {}
@@ -500,7 +581,8 @@ with tempfile.TemporaryDirectory() as td_comp:
                                         unresolved_steps += 1
                                     elif any(h == -1 for h in hits):
                                         partial_drops += 1
-                                break
+                                if not r.regs and not r.prev_moves and not r.prev_ctx_slots and r.gate_sig[0] == "always":
+                                    break
             for pt in meta.d1_points:
                 rb = d1_blocks[(pt.owner_tf, pt.node_idx, pt.seg0)]
                 for cid in pt.callers:
@@ -516,7 +598,8 @@ with tempfile.TemporaryDirectory() as td_comp:
                                         unresolved_steps += 1
                                     elif any(h == -1 for h in hits):
                                         partial_drops += 1
-                                break
+                                if not r.regs and not r.prev_moves and not r.prev_ctx_slots and r.gate_sig[0] == "always":
+                                    break
             assert unresolved_steps == 0, f"{label}: unresolved_steps={unresolved_steps}"
             assert partial_drops == 0, f"{label}: partial_drops={partial_drops}"
             print(f"[PASS] Bytecode replay `{label}`: rules={len(compiled_rules)}, checks={checks}, unresolved=0, partial_drops=0")

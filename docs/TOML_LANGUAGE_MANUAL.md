@@ -270,6 +270,7 @@ v3.3 在 `do` / `seq` 基础上新增 **`ban`** 与 **`allow`** 子集过滤动�
 | `group` / `cond` | string / int | **可选（默认可省略）**；仅需配合 `$rng status` 遥测统计时使用：`cond` 直接指定整数 ID；`group` 先查顶层 `[group_ids]` 表，未列出则自 `2100` 起自动分配（兼容旧字段 `stat`） |
 | `label` / `label_en` | string | 中/英文规则标签（用于 `--explain` 与运行期遥测显示） |
 | `after` / `until` / `every` / `when_gate` | int / string | 透传为 `after=` / `until=` / `every=` / `when=` 计数门控 |
+| **`reg`** | table | **运行期 THK 寄存器过滤**（直读 `cThinkEm + 0x640` 起的 `int32[22]`，`var_0..var_21`）：支持 `[conditions]` 别名（如 `reg = { bi_switch_timer = 1 }` / `reg = { var_0 = "4..5" }` / `reg = { var_0 = ">= 7" }` / `reg = { var_0 = "!= 0" }`），单条规则最多 4 项约束，编译为底层 `reg<N>=<expr>`；完全无状态（占 0 个 `ruleCounters` 槽位），且自动视为门控规则避免同节点多寄存器分支间误报遮蔽 |
 | **`prev_move`** / **`prev_when`** | string \| list / table \| string | 旧式兼容写法：分别过滤上一招命中目标 `move` 与发起时所在点位上下文 `prev_when`（不可与 `prev` 混用；`prev_when` 可单独使用） |
 | **`prev`** | string \| list \| table | **全功能上一招 + 上下文过滤**：`prev = "move"` 为简写；表写法 `prev = { move = "...", when = { ... }, d = 0\|1, in = "...", from = { ... } }` 支持同时或单独按招式与发起上下文（阶段/姿态/距离/角度/节点/调用者等）匹配，并支持将条件键直接平铺于 `prev` 表中。单点折叠为规则行内联 `prev_d/prev_f/prev_node/prev_seg0/prev_caller`；多点自动去重为独立 `ctx <name>` + `prev_ctx=<name>`，同样不占用 `ruleCounters` 槽位、不屏蔽后续无门控规则。仅匹配上次真实选择具体动作的决策（原版或控招均计，`ENDR`/`RANDOM`/`ELSER` 控制流不覆盖），且编译器会在“前置无门控规则完全禁用了目标招式导致无法触发”时发 `[WARNING]` |
 | `end` / `scope` | string | 透传序列选项：`end = "loop" \| "hold" \| "once"`，`scope = "fired" \| "node" \| "total"` |

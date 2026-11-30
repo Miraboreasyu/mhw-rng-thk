@@ -67,6 +67,7 @@ rule mon=91 d=0 f=0 node=12 seg0=1 -> 55:172,55:185 end=loop label="示例循环
 | `node` / `nodes` | `node=75`、`node=75,76`、`node=*` | 当前节点数组下标（即 `seg[END] + 0x24 - 10000`），逗号分隔最多 **8 个** |
 | `seg0` | `seg0=*`、`seg0=13`、`seg0=25+`、`seg0=1..9` | 本次 `RANDOM` 块第一个候选段的下标（游戏常用不同起始段区分方位/条件扇区） |
 | `caller` / `callers` | `caller=75,76`、`caller=129,130` | 仅对 `d=1` 有效：匹配完整 Frame 0 调用链 `callerChain[]`，兼容直跳与 1-hop 包装节点，最多 **8 个** |
+| `reg<0..21>` / `var_<0..21>` | `reg0=1`、`reg0=4..5`、`reg0=7+`、`reg0=..15`、`reg0=!=0`、`reg0>=7` | 实时读取 `cThinkEm + 0x640` 起的 22 个 THK 局部寄存器（`RegisterVar0..21`），支持精确值、闭区间、开区间与不等过滤；单条规则最多 **4 个**约束，完全无状态且不占计数槽（若上下文无有效 `cThinkEm` 则按不匹配处理） |
 | `prev` / `prev_move` | `prev=55:175`、`prev=55:175,55:179` | 匹配上次实际执行的**具体招式**（控招与原版掷骰均记，`ENDR`/`RANDOM`/`ELSER` 控制流不覆盖）；最多 **8 个** `file:node` |
 | `prev_d` / `prev_f` / `prev_node` / `prev_seg0` / `prev_caller` | `prev_d=0 prev_node=75 prev_seg0=36` | 内联匹配上一具体招式发起时的决策上下文（`LastMoveContext`）；所有已填字段之间为 **AND** 关系，**可不写 `prev=` 单独使用** |
 | `prev_ctx` | `prev_ctx=tail_ctx` | 引用前面用 `ctx <名称> ...` 定义的命名多槽上下文（槽间 **OR**、与同规则内联 `prev*` 字段为 **AND**），无状态不占计数槽 |

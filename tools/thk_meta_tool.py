@@ -57,6 +57,8 @@ MAX_FILTER_ITEMS = 8    # kMaxFilterItems in thk_engine.h
 MAX_STEP_CHOICES = 8    # kMaxStepChoices in thk_engine.h
 MAX_RULE_STEPS = 16     # kMaxRuleSteps in thk_engine.h
 MAX_RULE_COUNTERS = 1024  # kMaxRuleCounters in thk_engine.h
+MAX_REG_CONSTRAINTS = 4   # kMaxRegConstraints in thk_engine.h
+THK_REG_COUNT = 22        # kThkRegCount in thk_vm.h (`var_0`..`var_21`)
 
 CMP_MAP = {0: "==", 1: ">=", 2: ">", 3: "<=", 4: "<", 5: "!="}
 NEG_CMP = {"==": "!=", "!=": "==", ">=": "<", "<": ">=", ">": "<=", "<=": ">"}
@@ -3007,6 +3009,7 @@ class ParsedPresetRule:
     prev_move_pairs: Tuple[Tuple[int, int], ...] = ()
     prev_move_items: List[str] = dataclasses.field(default_factory=list)
     prev_sel_terms: List[str] = dataclasses.field(default_factory=list)
+    reg_specs: Tuple[Tuple[int, str], ...] = ()
 
 
 ALLOWED_RULE_KEYS: Set[str] = {
@@ -3040,7 +3043,116 @@ ALLOWED_RULE_KEYS: Set[str] = {
     "prev_move",
     "prev_when",
     "prev",
+    "reg",
 }
+
+
+def _normalize_reg_value_expr(raw_v: Any, key_name: str, idx: int, allow_negate: bool = True) -> Optional[str]:
+    if isinstance(raw_v, bool):
+        raise ValueError(f"Rule #{idx}: `reg.{key_name}` cannot be boolean {raw_v!r}")
+    if isinstance(raw_v, int):
+        if raw_v < -2147483648 or raw_v > 2147483647:
+            raise ValueError(f"Rule #{idx}: `reg.{key_name}` int out of int32 range ({raw_v})")
+        return str(raw_v)
+    sv = str(raw_v).strip()
+    if sv.lower().startswith("in "):
+        sv = sv[3:].strip()
+    sc = re.sub(r"\s+", "", sv)
+    if not sc:
+        raise ValueError(f"Rule #{idx}: `reg.{key_name}` cannot be empty")
+    if sc.lower() in ("*", "any"):
+        if not allow_negate:
+            raise ValueError(f"Rule #{idx}: `reg.{key_name}` cannot negate wildcard {raw_v!r}")
+        return None
+    if allow_negate:
+        m_ne = re.fullmatch(r"!=(-?\d+)", sc)
+        if m_ne:
+            v = int(m_ne.group(1))
+            return f"!={v}"
+        if sc.startswith("!"):
+            inner = sc[1:]
+            if not inner or inner.startswith("!"):
+                raise ValueError(f"Rule #{idx}: invalid `reg.{key_name}` negation {raw_v!r}")
+            norm_inner = _normalize_reg_value_expr(inner, key_name, idx, allow_negate=False)
+            assert norm_inner is not None
+            if re.fullmatch(r"-?\d+", norm_inner):
+                return f"!={norm_inner}"
+            return f"!{norm_inner}"
+    m_eq = re.fullmatch(r"(?:==|=)?(-?\d+)", sc)
+    if m_eq:
+        v = int(m_eq.group(1))
+        if v < -2147483648 or v > 2147483647:
+            raise ValueError(f"Rule #{idx}: `reg.{key_name}` int out of int32 range ({v})")
+        return str(v)
+    m_ge = re.fullmatch(r">=(-?\d+)", sc)
+    if m_ge:
+        v = int(m_ge.group(1))
+        return f"{v}+" if v >= 0 else f">={v}"
+    m_gt = re.fullmatch(r">(-?\d+)", sc)
+    if m_gt:
+        v = int(m_gt.group(1))
+        if v >= 2147483647:
+            raise ValueError(f"Rule #{idx}: `reg.{key_name}` overflow on >{v}")
+        v += 1
+        return f"{v}+" if v >= 0 else f">={v}"
+    m_le = re.fullmatch(r"<=(-?\d+)", sc)
+    if m_le:
+        return f"..{int(m_le.group(1))}"
+    m_lt = re.fullmatch(r"<(-?\d+)", sc)
+    if m_lt:
+        v = int(m_lt.group(1))
+        if v <= -2147483648:
+            raise ValueError(f"Rule #{idx}: `reg.{key_name}` underflow on <{v}")
+        return f"..{v - 1}"
+    m_plus = re.fullmatch(r"(-?\d+)\+", sc)
+    if m_plus:
+        v = int(m_plus.group(1))
+        return f"{v}+" if v >= 0 else f">={v}"
+    m_rng = re.fullmatch(r"(-?\d*)\.\.(-?\d*)", sc)
+    if m_rng:
+        lo_s, hi_s = m_rng.group(1), m_rng.group(2)
+        if not lo_s and not hi_s:
+            raise ValueError(f"Rule #{idx}: invalid empty range in `reg.{key_name}`")
+        lo = int(lo_s) if lo_s else None
+        hi = int(hi_s) if hi_s else None
+        if lo is not None and hi is not None:
+            if lo > hi:
+                raise ValueError(f"Rule #{idx}: `reg.{key_name}` inverted range {lo}..{hi}")
+            return str(lo) if lo == hi else f"{lo}..{hi}"
+        if lo is not None:
+            return f"{lo}+" if lo >= 0 else f">={lo}"
+        return f"..{hi}"
+    raise ValueError(f"Rule #{idx}: invalid `reg.{key_name}` constraint {raw_v!r}")
+
+
+def _parse_rule_reg_table(
+    raw_reg: Any,
+    idx: int,
+    grp: Optional[LoadedGroups],
+) -> List[Tuple[int, str]]:
+    if not isinstance(raw_reg, dict) or not raw_reg:
+        raise ValueError(f"Rule #{idx}: `reg` must be a non-empty TOML table (e.g. `reg = {{ var_0 = 1 }}`)")
+    specs: List[Tuple[int, str]] = []
+    conds = grp.conditions if grp is not None else {}
+    for raw_k, raw_v in raw_reg.items():
+        k_str = str(raw_k).strip()
+        resolved_k = conds.get(k_str, k_str).strip()
+        m_slot = re.fullmatch(r"(?:var_?|reg_?)(\d+)", resolved_k, re.IGNORECASE)
+        if not m_slot:
+            raise ValueError(
+                f"Rule #{idx}: `reg` key {k_str!r} (resolved={resolved_k!r}) is not a THK register (`var_0`..`var_21` / `reg0`..`reg21`)"
+            )
+        slot = int(m_slot.group(1))
+        if slot < 0 or slot >= THK_REG_COUNT:
+            raise ValueError(f"Rule #{idx}: `reg` slot {slot} out of range 0..{THK_REG_COUNT - 1}")
+        norm = _normalize_reg_value_expr(raw_v, k_str, idx)
+        if norm is not None:
+            specs.append((slot, norm))
+    if len(specs) > MAX_REG_CONSTRAINTS:
+        raise ValueError(
+            f"Rule #{idx}: `reg` specifies {len(specs)} constraints > kMaxRegConstraints={MAX_REG_CONSTRAINTS}"
+        )
+    return specs
 
 
 def _extract_selector_block(
@@ -3266,10 +3378,17 @@ def parse_preset_rule(
         prev_move_items = pm_items
         pm_str = ",".join(f"{tf}:{tn}" for tf, tn in prev_move_pairs)
         extra_parts.append(f"prev={pm_str}")
+    reg_specs_list: List[Tuple[int, str]] = []
+    if "reg" in rule:
+        reg_specs_list = _parse_rule_reg_table(rule["reg"], idx, grp)
+        for slot, norm_expr in reg_specs_list:
+            extra_parts.append(f"reg{slot}={norm_expr}")
     extra_str = (" " + " ".join(extra_parts)) if extra_parts else ""
     short_lbl = str(rule.get("label_en", rule.get("label", rhs_sem)))
     rule_desc = f"rule#{idx} ({short_lbl})"
-    has_gate = any(k in rule for k in ("after", "until", "every", "when_gate", "prev_move", "prev_when", "prev"))
+    has_gate = any(
+        k in rule for k in ("after", "until", "every", "when_gate", "prev_move", "prev_when", "prev", "reg")
+    )
     steps_cnt = len(rhs_sem.split(",")) if action_kind in ("do", "seq") else 1
     wg = str(rule.get("when_gate", "")).strip().lower()
     seq_sc = str(rule.get("scope", "fired")).strip().lower()
@@ -3297,6 +3416,7 @@ def parse_preset_rule(
         prev_move_pairs=prev_move_pairs,
         prev_move_items=prev_move_items,
         prev_sel_terms=prev_sel_terms,
+        reg_specs=tuple(reg_specs_list),
     )
 
 
@@ -3877,11 +3997,14 @@ def compile_preset_toml(
                 if parsed.prev_sel_terms:
                     p_bits.append(" ".join(parsed.prev_sel_terms))
                 prev_note = f" prev=[{' '.join(p_bits)}]"
+            reg_note = ""
+            if parsed.reg_specs:
+                reg_note = " reg=[" + " ".join(f"reg{s}={ex}" for s, ex in parsed.reg_specs) + "]"
             pt_summary = (f"{d0_cnt} d=0 pts" if d0_cnt else f"{d1_cnt} d=1 pts") + act_note
             note_suf = (" | " + "; ".join(pool_notes)) if pool_notes else f" -> {','.join(resolved_targets)}"
             body_lines.append(
                 f"# [#{idx} {rule.get('label_en', rule.get('label', ''))}] "
-                f"sel=[{' '.join(sel_terms)}]{prev_note}{fb_note} {parsed.action_kind}={rhs_sem} | {pt_summary}{note_suf}"
+                f"sel=[{' '.join(sel_terms)}]{reg_note}{prev_note}{fb_note} {parsed.action_kind}={rhs_sem} | {pt_summary}{note_suf}"
             )
 
         by_rhs_seg0: Dict[Tuple[str, str], List[int]] = defaultdict(list)
@@ -3993,6 +4116,18 @@ class CompiledContextSlot:
     moves: Tuple[Tuple[int, int], ...] = ()
 
 
+@dataclasses.dataclass(frozen=True)
+class CompiledRegConstraint:
+    slot: int
+    min_val: Optional[int] = None
+    max_val: Optional[int] = None
+    negate: bool = False
+
+    def matches(self, val: int) -> bool:
+        in_rng = (self.min_val is None or val >= self.min_val) and (self.max_val is None or val <= self.max_val)
+        return (not in_rng) if self.negate else in_rng
+
+
 @dataclasses.dataclass
 class CompiledRule:
     mon: int
@@ -4018,6 +4153,7 @@ class CompiledRule:
     prev_callers: List[int] = dataclasses.field(default_factory=list)
     prev_ctx_name: str = ""
     prev_ctx_slots: Tuple[CompiledContextSlot, ...] = ()
+    regs: Tuple[CompiledRegConstraint, ...] = ()
 
 
 def _parse_seg0_bounds(vl: str) -> Tuple[int, int]:
@@ -4030,6 +4166,66 @@ def _parse_seg0_bounds(vl: str) -> Tuple[int, int]:
         return int(vl[:-1]), -1
     v = int(vl)
     return v, v
+
+
+def _parse_low_reg_value(expr: str, slot: int, ctx_lbl: str, allow_negate: bool = True) -> Optional[CompiledRegConstraint]:
+    t = expr.strip().lower()
+    if not t:
+        raise ValueError(f"Empty register constraint in {ctx_lbl}")
+    if t in ("*", "any"):
+        if not allow_negate:
+            raise ValueError(f"Cannot negate wildcard register constraint in {ctx_lbl}")
+        return None
+    if t.startswith("!="):
+        v = int(t[2:].strip())
+        return CompiledRegConstraint(slot, v, v, True)
+    if t.startswith(">="):
+        return CompiledRegConstraint(slot, int(t[2:].strip()), None, False)
+    if t.startswith("<="):
+        return CompiledRegConstraint(slot, None, int(t[2:].strip()), False)
+    if t.startswith(">"):
+        v = int(t[1:].strip())
+        if v >= 2147483647:
+            raise ValueError(f"Register constraint overflow in {ctx_lbl}")
+        return CompiledRegConstraint(slot, v + 1, None, False)
+    if t.startswith("<"):
+        v = int(t[1:].strip())
+        if v <= -2147483648:
+            raise ValueError(f"Register constraint underflow in {ctx_lbl}")
+        return CompiledRegConstraint(slot, None, v - 1, False)
+    if t.startswith("!"):
+        if not allow_negate or t[1:].startswith("!"):
+            raise ValueError(f"Invalid negated register constraint in {ctx_lbl}")
+        inner = _parse_low_reg_value(t[1:], slot, ctx_lbl, allow_negate=False)
+        assert inner is not None
+        return CompiledRegConstraint(slot, inner.min_val, inner.max_val, not inner.negate)
+    if ".." in t:
+        lo_s, hi_s = t.split("..", 1)
+        lo_s, hi_s = lo_s.strip(), hi_s.strip()
+        if not lo_s and not hi_s:
+            raise ValueError(f"Empty range in register constraint in {ctx_lbl}")
+        lo = int(lo_s) if lo_s else None
+        hi = int(hi_s) if hi_s else None
+        if lo is not None and hi is not None and lo > hi:
+            raise ValueError(f"Inverted range in register constraint in {ctx_lbl}")
+        return CompiledRegConstraint(slot, lo, hi, False)
+    if t.endswith("+"):
+        return CompiledRegConstraint(slot, int(t[:-1].strip()), None, False)
+    v = int(t)
+    return CompiledRegConstraint(slot, v, v, False)
+
+
+def _try_parse_low_reg_token(tok: str, ctx_lbl: str) -> Tuple[bool, Optional[CompiledRegConstraint]]:
+    m = re.fullmatch(r"(?:reg_?|var_?)(\d+)(==|>=|<=|!=|=|>|<)(.*)", tok.strip(), re.IGNORECASE)
+    if not m:
+        return False, None
+    slot = int(m.group(1))
+    if slot < 0 or slot >= THK_REG_COUNT:
+        raise ValueError(f"Register slot {slot} out of range 0..{THK_REG_COUNT - 1} in {ctx_lbl}")
+    op = m.group(2)
+    rhs = m.group(3)
+    expr = rhs if op in ("=", "==") else (op + rhs)
+    return True, _parse_low_reg_value(expr, slot, ctx_lbl)
 
 
 def _parse_move_pairs_list(vl: str, ctx_lbl: str) -> Tuple[Tuple[int, int], ...]:
@@ -4136,6 +4332,7 @@ def parse_low_preset(path: str) -> Tuple[Set[str], List[CompiledRule]]:
                 raise ValueError(f"Unknown directive {toks[0]!r} in: {s}")
             r = CompiledRule(-1, -1, [], [], -1, -1, [], [], 2000 + (next_id - 10000), set(), s)
             g_scope, g_min, g_max, g_every = "always", 0, 0, ""
+            reg_list: List[CompiledRegConstraint] = []
             next_id += 1
             def parse_low_steps(rhs_expr: str) -> None:
                 for st in rhs_expr.split(","):
@@ -4163,6 +4360,14 @@ def parse_low_preset(path: str) -> Tuple[Set[str], List[CompiledRule]]:
                 if t == "->":
                     parse_low_steps(toks[i + 1])
                     i += 2
+                    continue
+                is_reg, rc = _try_parse_low_reg_token(t, f"'{s}'")
+                if is_reg:
+                    if rc is not None:
+                        if len(reg_list) >= MAX_REG_CONSTRAINTS:
+                            raise ValueError(f"Rule exceeds kMaxRegConstraints={MAX_REG_CONSTRAINTS}: {s}")
+                        reg_list.append(rc)
+                    i += 1
                     continue
                 k, v = t.split("=", 1)
                 kl = k.lower()
@@ -4222,6 +4427,7 @@ def parse_low_preset(path: str) -> Tuple[Set[str], List[CompiledRule]]:
                         g_scope = "rule"
                 i += 1
             r.gate_sig = (g_scope, g_min, g_max, g_every)
+            r.regs = tuple(reg_list)
             rules.append(r)
     return disabled, rules
 
@@ -4261,6 +4467,7 @@ def eval_low_rule_set(
     cands: Sequence[RandCandidate],
     prev_move: Optional[Tuple[int, int]] = None,
     prev_ctx: Optional[Dict[str, Any]] = None,
+    regs: Optional[Dict[int, int]] = None,
 ):
     def resolve_spec(sp: str) -> int:
         if sp in ("VANILLA", "PASS", "SKIP", "-"):
@@ -4332,6 +4539,11 @@ def eval_low_rule_set(
             continue
         if r.callers and not any(c in r.callers for c in callers):
             continue
+        if r.regs:
+            if regs is None:
+                continue
+            if not all((rc.slot in regs) and rc.matches(regs[rc.slot]) for rc in r.regs):
+                continue
         has_prev_req = bool(
             r.prev_moves
             or r.prev_depth >= 0

@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -125,6 +126,162 @@ inline bool ParseSeg0Range(const std::string& raw, std::int32_t& outMin, std::in
     if (!ParseSignedIntStrict(t, exact)) return false;
     outMin = exact;
     outMax = exact;
+    return true;
+}
+
+// Parse register constraint expression: `*`/`any`, `5`, `4..5`, `..15`, `7+`, `7..`,
+// `>=7`, `<=15`, `>0`, `<7`, `!=0`, `!0`, `!4..5`.
+inline bool ParseRegValueSpec(const std::string& raw,
+                              std::uint8_t slot,
+                              ThkRegConstraint& out,
+                              bool& outWildcard) {
+    out         = ThkRegConstraint{};
+    out.slot    = slot;
+    outWildcard = false;
+    const std::string t = LowerAscii(TrimAscii(raw));
+    if (t.empty()) return false;
+    if (t == "*" || t == "any") {
+        outWildcard = true;
+        return true;
+    }
+    if (t.rfind("!=", 0U) == 0U) {
+        std::int32_t v = 0;
+        if (!ParseSignedIntStrict(TrimAscii(t.substr(2U)), v)) return false;
+        out.hasMin = true;
+        out.hasMax = true;
+        out.minVal = v;
+        out.maxVal = v;
+        out.negate = true;
+        return true;
+    }
+    if (t.rfind(">=", 0U) == 0U) {
+        std::int32_t v = 0;
+        if (!ParseSignedIntStrict(TrimAscii(t.substr(2U)), v)) return false;
+        out.hasMin = true;
+        out.minVal = v;
+        return true;
+    }
+    if (t.rfind("<=", 0U) == 0U) {
+        std::int32_t v = 0;
+        if (!ParseSignedIntStrict(TrimAscii(t.substr(2U)), v)) return false;
+        out.hasMax = true;
+        out.maxVal = v;
+        return true;
+    }
+    if (t[0] == '>') {
+        std::int32_t v = 0;
+        if (!ParseSignedIntStrict(TrimAscii(t.substr(1U)), v)) return false;
+        if (v == (std::numeric_limits<std::int32_t>::max)()) return false;
+        out.hasMin = true;
+        out.minVal = v + 1;
+        return true;
+    }
+    if (t[0] == '<') {
+        std::int32_t v = 0;
+        if (!ParseSignedIntStrict(TrimAscii(t.substr(1U)), v)) return false;
+        if (v == (std::numeric_limits<std::int32_t>::min)()) return false;
+        out.hasMax = true;
+        out.maxVal = v - 1;
+        return true;
+    }
+    if (t[0] == '!') {
+        const std::string inner = TrimAscii(t.substr(1U));
+        if (inner.empty() || inner[0] == '!' || inner == "*" || inner == "any") return false;
+        bool innerWild = false;
+        if (!ParseRegValueSpec(inner, slot, out, innerWild) || innerWild) return false;
+        out.negate = !out.negate;
+        return true;
+    }
+    const std::size_t dots = t.find("..");
+    if (dots != std::string::npos) {
+        const std::string lo = TrimAscii(t.substr(0U, dots));
+        const std::string hi = TrimAscii(t.substr(dots + 2U));
+        if (lo.empty() && hi.empty()) return false;
+        if (!lo.empty()) {
+            if (!ParseSignedIntStrict(lo, out.minVal)) return false;
+            out.hasMin = true;
+        }
+        if (!hi.empty()) {
+            if (!ParseSignedIntStrict(hi, out.maxVal)) return false;
+            out.hasMax = true;
+        }
+        if (out.hasMin && out.hasMax && out.minVal > out.maxVal) return false;
+        return true;
+    }
+    if (t.back() == '+') {
+        std::int32_t v = 0;
+        if (!ParseSignedIntStrict(TrimAscii(t.substr(0U, t.size() - 1U)), v)) return false;
+        out.hasMin = true;
+        out.minVal = v;
+        return true;
+    }
+    std::int32_t exact = 0;
+    if (!ParseSignedIntStrict(t, exact)) return false;
+    out.hasMin = true;
+    out.hasMax = true;
+    out.minVal = exact;
+    out.maxVal = exact;
+    return true;
+}
+
+// Parse a register token (`reg0=1`, `reg0=4..5`, `reg0=7+`, `reg0=!=0`, `reg0>=7`, `var_0=1..15`).
+// Sets `outIsRegKey = true` whenever the token has a `reg<N>` / `var<N>` prefix + comparison operator.
+inline bool TryParseRegToken(const std::string& tok, ThkRuleFilter& filter, bool& outIsRegKey) {
+    outIsRegKey = false;
+    const std::string low = LowerAscii(TrimAscii(tok));
+    std::size_t pos = 0U;
+    if (low.rfind("reg_", 0U) == 0U) pos = 4U;
+    else if (low.rfind("reg", 0U) == 0U) pos = 3U;
+    else if (low.rfind("var_", 0U) == 0U) pos = 4U;
+    else if (low.rfind("var", 0U) == 0U) pos = 3U;
+    else return false;
+
+    const std::size_t digStart = pos;
+    while (pos < low.size() && low[pos] >= '0' && low[pos] <= '9') ++pos;
+    if (pos == digStart || pos >= low.size()) return false;
+
+    std::string op;
+    std::string rhs;
+    if (low.compare(pos, 2U, "==") == 0) {
+        op  = "=";
+        rhs = low.substr(pos + 2U);
+    } else if (low.compare(pos, 2U, ">=") == 0) {
+        op  = ">=";
+        rhs = low.substr(pos + 2U);
+    } else if (low.compare(pos, 2U, "<=") == 0) {
+        op  = "<=";
+        rhs = low.substr(pos + 2U);
+    } else if (low.compare(pos, 2U, "!=") == 0) {
+        op  = "!=";
+        rhs = low.substr(pos + 2U);
+    } else if (low[pos] == '=') {
+        op  = "=";
+        rhs = low.substr(pos + 1U);
+    } else if (low[pos] == '>') {
+        op  = ">";
+        rhs = low.substr(pos + 1U);
+    } else if (low[pos] == '<') {
+        op  = "<";
+        rhs = low.substr(pos + 1U);
+    } else {
+        return false;
+    }
+
+    outIsRegKey = true;
+    std::uint32_t slotU = 0U;
+    if (!ParseUnsignedIntStrict(low.substr(digStart, pos - digStart), slotU) || slotU >= kThkRegCount) {
+        return false;
+    }
+
+    const std::string expr = (op == "=") ? rhs : (op + rhs);
+    ThkRegConstraint rc{};
+    bool isWild = false;
+    if (!ParseRegValueSpec(expr, static_cast<std::uint8_t>(slotU), rc, isWild)) {
+        return false;
+    }
+    if (isWild) return true;
+    if (filter.regCount >= kMaxRegConstraints) return false;
+    filter.regs[filter.regCount++] = rc;
     return true;
 }
 
@@ -441,6 +598,14 @@ inline bool ParsePresetFromText(const std::string& content,
                 }
                 ++t;
                 continue;
+            }
+            bool isRegTok = false;
+            if (TryParseRegToken(tok, r.filter, isRegTok)) {
+                continue;
+            }
+            if (isRegTok) {
+                outErr = "line " + std::to_string(lineNo) + ": bad register filter '" + tok + "'";
+                return false;
             }
             const std::size_t posEq = tok.find('=');
             if (posEq == std::string::npos) {
