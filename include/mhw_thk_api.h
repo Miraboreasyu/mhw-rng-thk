@@ -72,15 +72,37 @@ struct MhwThkServiceApi {
         const char* customCmdsOrNull,
         char*       outErr,
         std::size_t errCap);
+
+    // ---- structSize-gated tail (apiVersion remains 1; check structSize >= kMhwThkServiceApiRuntimeBlobSize) ----
+    // Captures live mutable quest-time THK runtime state (`trackers[8]` active entries,
+    // `globalTickSeq`, `recentEvents`, `recentControlled`, `diag`) into a versioned blob.
+    // Probe required size with `(nullptr, 0)`; returns bytes written on success, or `0` if `bufCap` is too small.
+    std::uint32_t (__fastcall *CaptureRuntimeBlob)(void* outBuf, std::uint32_t bufCap);
+
+    // Atomically validates (magic/version/size/bounds) and restores live mutable quest-time
+    // THK runtime state under `g_stateMx`. On failure, live state is NOT modified.
+    bool (__fastcall *RestoreRuntimeBlob)(const void* buf, std::uint32_t bufSize);
 };
 #pragma pack(pop)
+
+constexpr std::size_t kMhwThkServiceApiV1Size =
+    offsetof(MhwThkServiceApi, ApplyConfig) + sizeof(MhwThkServiceApi::ApplyConfig);
+constexpr std::size_t kMhwThkServiceApiRuntimeBlobSize =
+    offsetof(MhwThkServiceApi, RestoreRuntimeBlob) + sizeof(MhwThkServiceApi::RestoreRuntimeBlob);
+
+inline bool MhwThk_HasRuntimeBlobApi(const MhwThkServiceApi* thk) noexcept {
+    return thk &&
+           thk->structSize >= kMhwThkServiceApiRuntimeBlobSize &&
+           thk->CaptureRuntimeBlob != nullptr &&
+           thk->RestoreRuntimeBlob != nullptr;
+}
 
 // ---- Inline Service Convenience Helpers (Graceful No-Op when `rng_thk.dll` is unloaded) ----
 
 inline bool MhwThk_TryGetTotalDecisions(const MhwRngHostApi* host,
                                         std::uint64_t* outDecisions) noexcept {
     if (!host || !outDecisions) return false;
-    MhwRngServiceGuard<MhwThkServiceApi> thk(host, kMhwThkServiceName, kMhwThkApiVersion);
+    MhwRngServiceGuard<MhwThkServiceApi> thk(host, kMhwThkServiceName, kMhwThkApiVersion, kMhwThkServiceApiV1Size);
     if (!thk || !thk->GetTotalDecisions) return false;
     *outDecisions = thk->GetTotalDecisions();
     return true;
@@ -100,7 +122,7 @@ inline bool MhwThk_TryGetConfigSnapshot(const MhwRngHostApi* host,
                                         std::size_t  cmdsCap,
                                         std::size_t* outCmdsNeed) noexcept {
     if (!host) return false;
-    MhwRngServiceGuard<MhwThkServiceApi> thk(host, kMhwThkServiceName, kMhwThkApiVersion);
+    MhwRngServiceGuard<MhwThkServiceApi> thk(host, kMhwThkServiceName, kMhwThkApiVersion, kMhwThkServiceApiV1Size);
     if (!thk || !thk->GetConfigSnapshot) return false;
     return thk->GetConfigSnapshot(outPresetName, nameCap,
                                   outPresetSha256, shaCap,
@@ -117,9 +139,29 @@ inline bool MhwThk_TryApplyConfig(const MhwRngHostApi* host,
                                   char*       outErr,
                                   std::size_t errCap) noexcept {
     if (!host) return false;
-    MhwRngServiceGuard<MhwThkServiceApi> thk(host, kMhwThkServiceName, kMhwThkApiVersion);
+    MhwRngServiceGuard<MhwThkServiceApi> thk(host, kMhwThkServiceName, kMhwThkApiVersion, kMhwThkServiceApiV1Size);
     if (!thk || !thk->ApplyConfig) return false;
     return thk->ApplyConfig(presetName, presetBodyOrNull,
                             disabledTagsCsvOrNull, customCmdsOrNull,
                             outErr, errCap);
+}
+
+inline std::uint32_t MhwThk_TryCaptureRuntimeBlob(const MhwRngHostApi* host,
+                                                  void* outBuf,
+                                                  std::uint32_t bufCap) noexcept {
+    if (!host) return 0U;
+    MhwRngServiceGuard<MhwThkServiceApi> thk(
+        host, kMhwThkServiceName, kMhwThkApiVersion, kMhwThkServiceApiRuntimeBlobSize);
+    if (!thk || !thk->CaptureRuntimeBlob) return 0U;
+    return thk->CaptureRuntimeBlob(outBuf, bufCap);
+}
+
+inline bool MhwThk_TryRestoreRuntimeBlob(const MhwRngHostApi* host,
+                                         const void* buf,
+                                         std::uint32_t bufSize) noexcept {
+    if (!host || !buf || bufSize == 0U) return false;
+    MhwRngServiceGuard<MhwThkServiceApi> thk(
+        host, kMhwThkServiceName, kMhwThkApiVersion, kMhwThkServiceApiRuntimeBlobSize);
+    if (!thk || !thk->RestoreRuntimeBlob) return false;
+    return thk->RestoreRuntimeBlob(buf, bufSize);
 }

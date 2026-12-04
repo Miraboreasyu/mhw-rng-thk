@@ -21,6 +21,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -47,6 +48,21 @@ MhwRngHookHandle                 g_worldEvTitleReturn = kMhwRngInvalidHandle;
 
 void __fastcall OnWorldEvent(const MhwRngCustomEvent* ev, void*) {
     if (!ev || !ev->topic) return;
+    // Belt-and-suspenders alongside `MhwWorldApi::SyncBaseline`: if an older `mhw_world.dll`
+    // fires a false `quest_enter` because TAS rewind moved `questElapsedTicks` backwards > 60F
+    // within the exact same quest/stage/player, do not wipe restored THK runtime trackers.
+    if (std::strcmp(ev->topic, kMhwWorldEvQuestEnter) == 0 &&
+        ev->payload && ev->payloadSize >= sizeof(MhwWorldEventPayload)) {
+        const auto* wp = static_cast<const MhwWorldEventPayload*>(ev->payload);
+        const bool sameQuestRewind =
+            (wp->prev.inQuest != 0U) && (wp->curr.inQuest != 0U) &&
+            (wp->prev.questId == wp->curr.questId) && (wp->curr.questId != 0U) &&
+            (wp->prev.stageId == wp->curr.stageId) &&
+            (wp->prev.localPlayerPtr != 0ULL) &&
+            (wp->prev.localPlayerPtr == wp->curr.localPlayerPtr) &&
+            (wp->curr.questElapsedTicks >= 60);
+        if (sameQuestRewind) return;
+    }
     std::lock_guard<std::mutex> lk(g_stateMx);
     g_engine.ResetRuntimeTrackers();
 }
@@ -1616,12 +1632,258 @@ bool __fastcall Svc_ThkApplyConfig(const char* presetName,
     return true;
 }
 
+constexpr std::uint32_t kThkRuntimeBlobMagic   = 0x42524B54U; // 'TKRB'
+constexpr std::uint32_t kThkRuntimeBlobVersion = 1U;
+
+static_assert(std::is_trivially_copyable_v<thk::NodeVisitEntry>,   "NodeVisitEntry must be trivially copyable");
+static_assert(std::is_trivially_copyable_v<thk::MoveHitEntry>,     "MoveHitEntry must be trivially copyable");
+static_assert(std::is_trivially_copyable_v<thk::RuleCounterEntry>, "RuleCounterEntry must be trivially copyable");
+static_assert(std::is_trivially_copyable_v<thk::LastMoveContext>,  "LastMoveContext must be trivially copyable");
+static_assert(std::is_trivially_copyable_v<thk::ThkEventRecord>,   "ThkEventRecord must be trivially copyable");
+static_assert(std::is_trivially_copyable_v<thk::ThkDiagCounters>,  "ThkDiagCounters must be trivially copyable");
+
+#pragma pack(push, 1)
+struct ThkRuntimeBlobHeader {
+    std::uint32_t        magic;
+    std::uint32_t        version;
+    std::uint32_t        totalBytes;
+    std::uint32_t        activeTrackerCount;
+    std::uint64_t        globalTickSeq;
+    std::uint32_t        recentEventCount;
+    std::uint32_t        recentCtrlCount;
+    thk::ThkDiagCounters diag;
+};
+
+struct ThkRuntimeTrackerHeader {
+    std::uint32_t        slotIdx;
+    std::uint32_t        monsterId;
+    std::uint64_t        monsterPtr;
+    std::uint64_t        lastTouchSeq;
+    std::uint64_t        totalDecisions;
+    std::uint32_t        nodeCount;
+    std::uint32_t        moveCount;
+    std::uint32_t        ruleCntCount;
+    thk::LastMoveContext lastMove;
+};
+#pragma pack(pop)
+
+std::uint32_t __fastcall Svc_ThkCaptureRuntimeBlob(void* outBuf, std::uint32_t bufCap) noexcept {
+    std::lock_guard<std::mutex> lk(g_stateMx);
+
+    const std::size_t evCnt   = (std::min)(g_engine.recentEventCount, thk::kRecentEventCap);
+    const std::size_t ctrlCnt = (std::min)(g_engine.recentCtrlCount,  thk::kControlledCap);
+
+    std::uint32_t activeTrackers = 0U;
+    std::size_t   needed         = sizeof(ThkRuntimeBlobHeader) +
+                                   evCnt * sizeof(thk::ThkEventRecord) +
+                                   ctrlCnt * sizeof(thk::ThkEventRecord);
+    for (std::size_t i = 0U; i < thk::kMaxTrackers; ++i) {
+        const auto& tr = g_engine.trackers[i];
+        if (!tr.inUse) continue;
+        ++activeTrackers;
+        const std::size_t nc = (std::min)(tr.nodeCount,    thk::kMaxNodeEntries);
+        const std::size_t mc = (std::min)(tr.moveCount,    thk::kMaxMoveEntries);
+        const std::size_t rc = (std::min)(tr.ruleCntCount, thk::kMaxRuleCounters);
+        needed += sizeof(ThkRuntimeTrackerHeader) +
+                  nc * sizeof(thk::NodeVisitEntry) +
+                  mc * sizeof(thk::MoveHitEntry) +
+                  rc * sizeof(thk::RuleCounterEntry);
+    }
+
+    const auto totalU32 = static_cast<std::uint32_t>(needed);
+    if (!outBuf || bufCap == 0U) {
+        return totalU32;
+    }
+    if (bufCap < totalU32) {
+        return 0U;
+    }
+
+    auto* dst = static_cast<std::uint8_t*>(outBuf);
+    std::size_t off = 0U;
+
+    ThkRuntimeBlobHeader hdr{};
+    hdr.magic              = kThkRuntimeBlobMagic;
+    hdr.version            = kThkRuntimeBlobVersion;
+    hdr.totalBytes         = totalU32;
+    hdr.activeTrackerCount = activeTrackers;
+    hdr.globalTickSeq      = g_engine.globalTickSeq;
+    hdr.recentEventCount   = static_cast<std::uint32_t>(evCnt);
+    hdr.recentCtrlCount    = static_cast<std::uint32_t>(ctrlCnt);
+    hdr.diag               = g_engine.diag;
+    std::memcpy(dst + off, &hdr, sizeof(hdr));
+    off += sizeof(hdr);
+
+    if (evCnt > 0U) {
+        const std::size_t bytes = evCnt * sizeof(thk::ThkEventRecord);
+        std::memcpy(dst + off, g_engine.recentEvents, bytes);
+        off += bytes;
+    }
+    if (ctrlCnt > 0U) {
+        const std::size_t bytes = ctrlCnt * sizeof(thk::ThkEventRecord);
+        std::memcpy(dst + off, g_engine.recentControlled, bytes);
+        off += bytes;
+    }
+
+    for (std::size_t i = 0U; i < thk::kMaxTrackers; ++i) {
+        const auto& tr = g_engine.trackers[i];
+        if (!tr.inUse) continue;
+        const std::size_t nc = (std::min)(tr.nodeCount,    thk::kMaxNodeEntries);
+        const std::size_t mc = (std::min)(tr.moveCount,    thk::kMaxMoveEntries);
+        const std::size_t rc = (std::min)(tr.ruleCntCount, thk::kMaxRuleCounters);
+
+        ThkRuntimeTrackerHeader th{};
+        th.slotIdx        = static_cast<std::uint32_t>(i);
+        th.monsterId      = tr.monsterId;
+        th.monsterPtr     = static_cast<std::uint64_t>(tr.monsterPtr);
+        th.lastTouchSeq   = tr.lastTouchSeq;
+        th.totalDecisions = tr.totalDecisions;
+        th.nodeCount      = static_cast<std::uint32_t>(nc);
+        th.moveCount      = static_cast<std::uint32_t>(mc);
+        th.ruleCntCount   = static_cast<std::uint32_t>(rc);
+        th.lastMove       = tr.lastMove;
+        std::memcpy(dst + off, &th, sizeof(th));
+        off += sizeof(th);
+
+        if (nc > 0U) {
+            const std::size_t bytes = nc * sizeof(thk::NodeVisitEntry);
+            std::memcpy(dst + off, tr.nodeVisits, bytes);
+            off += bytes;
+        }
+        if (mc > 0U) {
+            const std::size_t bytes = mc * sizeof(thk::MoveHitEntry);
+            std::memcpy(dst + off, tr.moveHits, bytes);
+            off += bytes;
+        }
+        if (rc > 0U) {
+            const std::size_t bytes = rc * sizeof(thk::RuleCounterEntry);
+            std::memcpy(dst + off, tr.ruleCounters, bytes);
+            off += bytes;
+        }
+    }
+    return static_cast<std::uint32_t>(off);
+}
+
+bool __fastcall Svc_ThkRestoreRuntimeBlob(const void* buf, std::uint32_t bufSize) noexcept {
+    if (!buf || bufSize < sizeof(ThkRuntimeBlobHeader)) return false;
+
+    const auto* src = static_cast<const std::uint8_t*>(buf);
+    ThkRuntimeBlobHeader hdr{};
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (hdr.magic != kThkRuntimeBlobMagic ||
+        hdr.version != kThkRuntimeBlobVersion ||
+        hdr.totalBytes < sizeof(ThkRuntimeBlobHeader) ||
+        hdr.totalBytes > bufSize ||
+        hdr.activeTrackerCount > thk::kMaxTrackers ||
+        hdr.recentEventCount > thk::kRecentEventCap ||
+        hdr.recentCtrlCount > thk::kControlledCap) {
+        return false;
+    }
+
+    // Pass 1: strict structural & bounds validation before mutating live state.
+    const std::size_t total = hdr.totalBytes;
+    std::size_t off = sizeof(ThkRuntimeBlobHeader);
+    const std::size_t evBytes   = static_cast<std::size_t>(hdr.recentEventCount) * sizeof(thk::ThkEventRecord);
+    const std::size_t ctrlBytes = static_cast<std::size_t>(hdr.recentCtrlCount) * sizeof(thk::ThkEventRecord);
+    if (total - off < evBytes) return false;
+    off += evBytes;
+    if (total - off < ctrlBytes) return false;
+    off += ctrlBytes;
+
+    std::uint32_t seenMask = 0U;
+    for (std::uint32_t t = 0U; t < hdr.activeTrackerCount; ++t) {
+        if (total - off < sizeof(ThkRuntimeTrackerHeader)) return false;
+        ThkRuntimeTrackerHeader th{};
+        std::memcpy(&th, src + off, sizeof(th));
+        off += sizeof(th);
+        if (th.slotIdx >= thk::kMaxTrackers ||
+            (seenMask & (1U << th.slotIdx)) != 0U ||
+            th.nodeCount > thk::kMaxNodeEntries ||
+            th.moveCount > thk::kMaxMoveEntries ||
+            th.ruleCntCount > thk::kMaxRuleCounters) {
+            return false;
+        }
+        seenMask |= (1U << th.slotIdx);
+        const std::size_t nb = static_cast<std::size_t>(th.nodeCount) * sizeof(thk::NodeVisitEntry);
+        const std::size_t mb = static_cast<std::size_t>(th.moveCount) * sizeof(thk::MoveHitEntry);
+        const std::size_t rb = static_cast<std::size_t>(th.ruleCntCount) * sizeof(thk::RuleCounterEntry);
+        if (total - off < nb) return false;
+        off += nb;
+        if (total - off < mb) return false;
+        off += mb;
+        if (total - off < rb) return false;
+        off += rb;
+    }
+    if (off != total) return false;
+
+    // Pass 2: atomic restore under g_stateMx.
+    std::lock_guard<std::mutex> lk(g_stateMx);
+    for (std::size_t i = 0U; i < thk::kMaxTrackers; ++i) {
+        g_engine.trackers[i].Clear();
+    }
+    g_engine.globalTickSeq    = hdr.globalTickSeq;
+    g_engine.diag             = hdr.diag;
+    g_engine.recentEventCount = hdr.recentEventCount;
+    g_engine.recentCtrlCount  = hdr.recentCtrlCount;
+
+    off = sizeof(ThkRuntimeBlobHeader);
+    for (std::size_t i = 0U; i < thk::kRecentEventCap; ++i) {
+        g_engine.recentEvents[i] = thk::ThkEventRecord{};
+    }
+    if (evBytes > 0U) {
+        std::memcpy(g_engine.recentEvents, src + off, evBytes);
+        off += evBytes;
+    }
+    for (std::size_t i = 0U; i < thk::kControlledCap; ++i) {
+        g_engine.recentControlled[i] = thk::ThkEventRecord{};
+    }
+    if (ctrlBytes > 0U) {
+        std::memcpy(g_engine.recentControlled, src + off, ctrlBytes);
+        off += ctrlBytes;
+    }
+
+    for (std::uint32_t t = 0U; t < hdr.activeTrackerCount; ++t) {
+        ThkRuntimeTrackerHeader th{};
+        std::memcpy(&th, src + off, sizeof(th));
+        off += sizeof(th);
+
+        auto& tr = g_engine.trackers[th.slotIdx];
+        tr.inUse          = true;
+        tr.monsterPtr     = static_cast<std::uintptr_t>(th.monsterPtr);
+        tr.monsterId      = th.monsterId;
+        tr.lastTouchSeq   = th.lastTouchSeq;
+        tr.totalDecisions = th.totalDecisions;
+        tr.nodeCount      = th.nodeCount;
+        tr.moveCount      = th.moveCount;
+        tr.ruleCntCount   = th.ruleCntCount;
+        tr.lastMove       = th.lastMove;
+
+        if (th.nodeCount > 0U) {
+            const std::size_t nb = static_cast<std::size_t>(th.nodeCount) * sizeof(thk::NodeVisitEntry);
+            std::memcpy(tr.nodeVisits, src + off, nb);
+            off += nb;
+        }
+        if (th.moveCount > 0U) {
+            const std::size_t mb = static_cast<std::size_t>(th.moveCount) * sizeof(thk::MoveHitEntry);
+            std::memcpy(tr.moveHits, src + off, mb);
+            off += mb;
+        }
+        if (th.ruleCntCount > 0U) {
+            const std::size_t rb = static_cast<std::size_t>(th.ruleCntCount) * sizeof(thk::RuleCounterEntry);
+            std::memcpy(tr.ruleCounters, src + off, rb);
+            off += rb;
+        }
+    }
+    return true;
+}
+
 const MhwThkServiceApi kThkServiceApi = {
     sizeof(MhwThkServiceApi),
     kMhwThkApiVersion,
     &Svc_ThkGetTotalDecisions,
     &Svc_ThkGetConfigSnapshot,
-    &Svc_ThkApplyConfig
+    &Svc_ThkApplyConfig,
+    &Svc_ThkCaptureRuntimeBlob,
+    &Svc_ThkRestoreRuntimeBlob
 };
 
 const MhwRngPluginDescriptor kPluginDesc = {
