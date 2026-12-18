@@ -42,9 +42,18 @@ std::string                      g_activePresetSha256{};
 std::vector<CustomRuleCmdRecord> g_customRuleCmds{};
 bool                             g_fatalisFarMulti    = false;
 bool                             g_fatalisGuards      = true;
+MhwRngHookHandle                 g_thkHookHandle      = kMhwRngInvalidHandle;
+bool                             g_thkPostHookActive  = false;
 MhwRngHookHandle                 g_worldEvQuestEnter  = kMhwRngInvalidHandle;
 MhwRngHookHandle                 g_worldEvQuestLeave  = kMhwRngInvalidHandle;
 MhwRngHookHandle                 g_worldEvTitleReturn = kMhwRngInvalidHandle;
+
+struct PendingThkObserve {
+    bool            active       = false;
+    std::uint32_t   nodeVisitNum = 0U;
+    thk::ThkVmContext lc{};
+};
+thread_local PendingThkObserve g_tlsPendingObserve{};
 
 void __fastcall OnWorldEvent(const MhwRngCustomEvent* ev, void*) {
     if (!ev || !ev->topic) return;
@@ -227,12 +236,13 @@ void FormatSpecText(const thk::ThkBranchSpec& sp, char* out, std::size_t cap) {
 }
 
 // ============================================================================
-//  Pull-Mode Hook on `RVA 0x1339C8C` (`cThinkMgr::updateThk`)
+//  Pull-Mode Pre/Post Hook on `RVA 0x1339C8C` (`cThinkMgr::updateThk`)
 // ============================================================================
 
 void __fastcall OnThkRandomDraw(const MhwRngDrawContext* ctx,
                                 MhwRngHookDecision* ioDecision,
                                 void*) {
+    g_tlsPendingObserve.active = false;
     if (!ioDecision) return;
 
     bool needInspect = false;
@@ -288,22 +298,48 @@ void __fastcall OnThkRandomDraw(const MhwRngDrawContext* ctx,
         return;
     }
 
-    if (needObserveVanilla && ctx && ctx->DrawDeterministic) {
-        // Call DrawDeterministic strictly OUTSIDE `g_stateMx`!
-        const std::uint32_t detU32 = ctx->DrawDeterministic(thk::kRvaThkUpdateRandom, 0U);
-        const std::int32_t chosen  = thk::SimulateThkRollChoice(lc, detU32);
-        {
-            std::lock_guard<std::mutex> lk(g_stateMx);
-            g_engine.RecordObservedVanillaLocked(lc, detU32, chosen, nodeVisitNum);
+    if (needObserveVanilla) {
+        if (g_thkPostHookActive) {
+            // Defer natural move observation to `OnThkRandomDrawPost`:
+            // - In `Selective` mode: lets untouched THK nodes run pure vanilla RNG without taint/override.
+            // - In `Takeover` mode: observes the kernel's deterministic base-slot value directly.
+            g_tlsPendingObserve.lc           = lc;
+            g_tlsPendingObserve.nodeVisitNum = nodeVisitNum;
+            g_tlsPendingObserve.active       = true;
+            ioDecision->action = kMhwRngActionUseCondition;
+            ioDecision->condId = 0U;
+            return;
         }
-        ioDecision->action = kMhwRngActionReturnValue;
-        ioDecision->condId = 0U;
-        ioDecision->value0 = detU32;
-        return;
+        if (ctx && ctx->DrawDeterministic) {
+            // Legacy fallback only when running on a host without `RegisterSlotHookEx`.
+            const std::uint32_t detU32 = ctx->DrawDeterministic(thk::kRvaThkUpdateRandom, 0U);
+            const std::int32_t chosen  = thk::SimulateThkRollChoice(lc, detU32);
+            {
+                std::lock_guard<std::mutex> lk(g_stateMx);
+                g_engine.RecordObservedVanillaLocked(lc, detU32, chosen, nodeVisitNum);
+            }
+            ioDecision->action = kMhwRngActionReturnValue;
+            ioDecision->condId = 0U;
+            ioDecision->value0 = detU32;
+            return;
+        }
     }
 
     ioDecision->action = kMhwRngActionUseCondition;
     ioDecision->condId = 0U;
+}
+
+void __fastcall OnThkRandomDrawPost(const MhwRngDrawContext* ctx,
+                                    MhwRngHookDecision*,
+                                    void*) {
+    if (!g_tlsPendingObserve.active) return;
+    g_tlsPendingObserve.active = false;
+    if (!ctx) return;
+
+    const std::uint32_t finalU32 = ctx->finalValue0;
+    const std::int32_t  chosen   = thk::SimulateThkRollChoice(g_tlsPendingObserve.lc, finalU32);
+    std::lock_guard<std::mutex> lk(g_stateMx);
+    g_engine.RecordObservedVanillaLocked(g_tlsPendingObserve.lc, finalU32, chosen, g_tlsPendingObserve.nodeVisitNum);
 }
 
 // ============================================================================
@@ -1921,7 +1957,23 @@ MHW_RNG_PLUGIN_EXPORT bool MhwRngPlugin_Init(const MhwRngHostApi* host, MhwRngPl
         &FormatThkSlotStatus,
         nullptr);
 
-    host->RegisterSlotHook(selfId, thk::kRvaThkUpdateRandom, &OnThkRandomDraw, nullptr);
+    g_thkHookHandle     = kMhwRngInvalidHandle;
+    g_thkPostHookActive = false;
+    if (host->RegisterSlotHookEx) {
+        MhwRngHookDesc hd{};
+        hd.structSize = sizeof(MhwRngHookDesc);
+        hd.rva        = thk::kRvaThkUpdateRandom;
+        hd.priority   = 0;
+        hd.flags      = kMhwRngHookPre | kMhwRngHookPost;
+        hd.preFn      = &OnThkRandomDraw;
+        hd.postFn     = &OnThkRandomDrawPost;
+        hd.userData   = nullptr;
+        g_thkHookHandle = host->RegisterSlotHookEx(selfId, &hd);
+        g_thkPostHookActive = (g_thkHookHandle != kMhwRngInvalidHandle);
+    }
+    if (!g_thkPostHookActive) {
+        host->RegisterSlotHook(selfId, thk::kRvaThkUpdateRandom, &OnThkRandomDraw, nullptr);
+    }
 
     MhwRng_RegisterSubcommandBi(
         host, selfId,
@@ -1952,6 +2004,8 @@ MHW_RNG_PLUGIN_EXPORT bool MhwRngPlugin_Init(const MhwRngHostApi* host, MhwRngPl
 MHW_RNG_PLUGIN_EXPORT void MhwRngPlugin_Shutdown() {
     const MhwRngHostApi* hostCopy = nullptr;
     MhwRngPluginId       selfCopy = 0U;
+    MhwRngHookHandle     thkHk    = kMhwRngInvalidHandle;
+    bool                 usedExHk = false;
     MhwRngHookHandle     ev1      = kMhwRngInvalidHandle;
     MhwRngHookHandle     ev2      = kMhwRngInvalidHandle;
     MhwRngHookHandle     ev3      = kMhwRngInvalidHandle;
@@ -1959,6 +2013,10 @@ MHW_RNG_PLUGIN_EXPORT void MhwRngPlugin_Shutdown() {
         std::lock_guard<std::mutex> lk(g_stateMx);
         hostCopy             = g_host;
         selfCopy             = g_selfId;
+        thkHk                = g_thkHookHandle;
+        usedExHk             = g_thkPostHookActive;
+        g_thkHookHandle      = kMhwRngInvalidHandle;
+        g_thkPostHookActive  = false;
         ev1                  = g_worldEvQuestEnter;
         ev2                  = g_worldEvQuestLeave;
         ev3                  = g_worldEvTitleReturn;
@@ -1973,6 +2031,13 @@ MHW_RNG_PLUGIN_EXPORT void MhwRngPlugin_Shutdown() {
         g_fatalisGuards      = true;
         g_host               = nullptr;
         g_selfId             = 0U;
+    }
+    if (hostCopy) {
+        if (usedExHk && thkHk != kMhwRngInvalidHandle && hostCopy->UnregisterSlotHookHandle) {
+            hostCopy->UnregisterSlotHookHandle(selfCopy, thkHk);
+        } else if (hostCopy->UnregisterSlotHook) {
+            hostCopy->UnregisterSlotHook(selfCopy, thk::kRvaThkUpdateRandom);
+        }
     }
     MhwRng_HostUnregisterService(hostCopy, selfCopy, kMhwThkServiceName);
     MhwRng_HostUnsubscribeEvent(hostCopy, selfCopy, ev1);
